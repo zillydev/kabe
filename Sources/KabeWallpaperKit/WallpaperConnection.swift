@@ -1,4 +1,4 @@
-// WallpaperAgent selectors and XPC classes adapted from Aerial 4.2.0 (see Aerial-LICENSE.txt).
+// WallpaperAgent selectors and XPC classes adapted from Aerial 4.2.0 (see LICENSES/Aerial-MIT.txt).
 import Foundation
 import os
 

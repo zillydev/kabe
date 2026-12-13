@@ -38,3 +38,7 @@ Choose another wallpaper in System Settings, toggle Kabe off in System Settings 
 ## Development
 
 See [the command map](AGENTS.md), [feature index](FEATURES.md) and [configuration spec](docs/specs/2026-12-13-config-driven-ux.md). Use `make test` for headless checks, `make hardware` for an isolated renderer measurement and `make proofs` for installation, sign-in and live wallpaper checks in a disposable Mac.
+
+## Acknowledgments
+
+`WallpaperExtensionKit` XPC selectors and wire formats in `KabeWallpaperKit` are adapted from [Aerial](https://github.com/JohnCoates/Aerial) ([MIT License](LICENSES/Aerial-MIT.txt)).

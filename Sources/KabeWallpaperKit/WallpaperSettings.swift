@@ -1,4 +1,4 @@
-// Wire format adapted from Aerial 4.2.0 (see Aerial-LICENSE.txt).
+// Wire format adapted from Aerial 4.2.0 (see LICENSES/Aerial-MIT.txt).
 import Foundation
 
 private struct Settings: Encodable {

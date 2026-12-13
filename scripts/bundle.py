@@ -129,7 +129,7 @@ def build(binaries):
         )
         resources = app / "Contents/Resources"
         resources.mkdir()
-        shutil.copy("Aerial-LICENSE.txt", resources)
+        shutil.copy("LICENSES/Aerial-MIT.txt", resources)
         entitlements = Path(temp) / "sandbox.plist"
         entitlements.write_bytes(plistlib.dumps(SANDBOX))
         sign = ["codesign", "--force", "--sign", "-", "--options", "runtime"]

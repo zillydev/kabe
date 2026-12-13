@@ -1,4 +1,4 @@
-// Snapshot wire layout adapted from Aerial 4.2.0 (see Aerial-LICENSE.txt).
+// Snapshot wire layout adapted from Aerial 4.2.0 (see LICENSES/Aerial-MIT.txt).
 import CoreGraphics
 import Foundation
 import IOSurface

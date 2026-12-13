@@ -1,4 +1,4 @@
-// Remote context wire layout adapted from Aerial 4.2.0 (see Aerial-LICENSE.txt).
+// Remote context wire layout adapted from Aerial 4.2.0 (see LICENSES/Aerial-MIT.txt).
 import AVFoundation
 import CoreGraphics
 import Foundation

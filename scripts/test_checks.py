@@ -73,8 +73,8 @@ class CheckTests(unittest.TestCase):
             subprocess.run(["ditto", "-x", "-k", "build/Kabe.zip", temp], check=True)
             app = Path(temp) / "Kabe.app"
             self.assertEqual(
-                (app / "Contents/Resources/Aerial-LICENSE.txt").read_bytes(),
-                Path("Aerial-LICENSE.txt").read_bytes(),
+                (app / "Contents/Resources/Aerial-MIT.txt").read_bytes(),
+                Path("LICENSES/Aerial-MIT.txt").read_bytes(),
             )
             subprocess.run(["codesign", "--verify", "--deep", "--strict", app], check=True)
             for name in ("Kabe", "KabeWallpaperExtension"):
