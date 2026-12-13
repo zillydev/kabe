@@ -48,9 +48,9 @@ final class VideoRenderer: @unchecked Sendable {
   private var length = 0.0
   private var minimumLoopLead: Double?
   private var failure: String?
-  private let publish: @Sendable () -> Void
+  private let publish: (@Sendable () -> Void)?
 
-  init(url: URL, publish: @escaping @Sendable () -> Void) throws {
+  init(url: URL, publish: (@Sendable () -> Void)? = nil) throws {
     self.url = url
     self.publish = publish
     var value: CMTimebase?
@@ -174,7 +174,7 @@ final class VideoRenderer: @unchecked Sendable {
             if accepted { break }
           }
           firstFrame = false
-          if pts.seconds >= nextReport {
+          if let publish, pts.seconds >= nextReport {
             nextReport = pts.seconds + 0.5
             publish()
           }
@@ -190,7 +190,7 @@ final class VideoRenderer: @unchecked Sendable {
         failure = error.localizedDescription
         updateRate()
       }
-      publish()
+      publish?()
     }
   }
 

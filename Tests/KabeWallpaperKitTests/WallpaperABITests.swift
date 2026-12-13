@@ -40,7 +40,7 @@ import Testing
   try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
   defer { try? FileManager.default.removeItem(at: directory) }
 
-  let host = WallpaperHost(directory: directory)
+  let host = WallpaperHost(directory: directory, diagnostics: true)
   _ = try host.picker()
   let control = directory.appendingPathComponent("control.json")
   let status = directory.appendingPathComponent("status.json")

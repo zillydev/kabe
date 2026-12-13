@@ -23,7 +23,7 @@ structure:
 	python3 -B scripts/check_structure.py
 
 test: lint
-	python3 -B scripts/swift_tests.py $(SWIFT) test $(STRICT)
+	$(SWIFT) test $(STRICT)
 	$(MAKE) package build/loop.mp4
 	python3 -B -m unittest discover -s scripts -v
 

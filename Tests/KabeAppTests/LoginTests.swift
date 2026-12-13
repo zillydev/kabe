@@ -1,3 +1,4 @@
+import Foundation
 import ServiceManagement
 import Testing
 
@@ -5,29 +6,24 @@ import Testing
 
 @Test func loginDecisions() throws {
   for state in [SMAppService.Status.notRegistered, .enabled, .requiresApproval, .notFound] {
-    #expect(LoginCommand.status.action(for: state) == .report)
     #expect(
-      LoginCommand.on.action(for: state)
+      LoginRegistration.action(for: state)
         == (state == .notRegistered || state == .notFound ? .register : .report))
-    let canRemove = state == .enabled || state == .requiresApproval
-    #expect(LoginCommand.off.action(for: state) == (canRemove ? .unregister : .report))
   }
-  #expect(try LoginCommand.status.result(for: .notFound) == "off")
-  #expect(try LoginCommand.off.result(for: .notFound) == "off")
-  #expect(throws: LoginCommand.Failure.missing) { try LoginCommand.on.result(for: .notFound) }
-  #expect(try LoginCommand.status.result(for: .requiresApproval) == "requires-approval")
-  #expect(try LoginCommand.status.result(for: .notRegistered) == "off")
-  #expect(try LoginCommand.status.result(for: .enabled) == "on")
-  #expect(try LoginCommand.on.result(for: .enabled) == "on")
-  #expect(try LoginCommand.off.result(for: .notRegistered) == "off")
-  #expect(throws: LoginCommand.Failure.approval) {
-    try LoginCommand.on.result(for: .requiresApproval)
+  #expect(try LoginRegistration.result(for: .enabled) == .enabled)
+  #expect(try LoginRegistration.result(for: .requiresApproval) == .requiresApproval)
+  #expect(throws: LoginRegistration.Failure.unchanged) {
+    try LoginRegistration.result(for: .notRegistered)
   }
-  #expect(throws: LoginCommand.Failure.unchanged) {
-    try LoginCommand.on.result(for: .notRegistered)
+  #expect(throws: LoginRegistration.Failure.missing) {
+    try LoginRegistration.result(for: .notFound)
   }
-  #expect(throws: LoginCommand.Failure.unchanged) { try LoginCommand.off.result(for: .enabled) }
-  #expect(throws: LoginCommand.Failure.unchanged) {
-    try LoginCommand.off.result(for: .requiresApproval)
-  }
+}
+
+@Test func expandPathResolvesHomePrefix() {
+  let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)
+  #expect(ConfigSync.expandPath("~", home: home) == "/Users/example")
+  #expect(
+    ConfigSync.expandPath("~/Movies/loop.mp4", home: home) == "/Users/example/Movies/loop.mp4")
+  #expect(ConfigSync.expandPath("/tmp/loop.mp4", home: home) == "/tmp/loop.mp4")
 }

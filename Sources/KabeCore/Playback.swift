@@ -1,5 +1,5 @@
 package enum PauseReason: String, Codable, CaseIterable, Sendable {
-  case policy, systemSleep, displaySleep, user, battery, coverage, locked, inactive
+  case systemSleep, displaySleep, battery, coverage, locked, inactive
 }
 
 package typealias PauseReasons = Set<PauseReason>
@@ -18,7 +18,7 @@ package struct Playback: Sendable {
 
   package var effectiveReasons: PauseReasons {
     guard reasons.contains(.locked) else { return reasons }
-    return reasons.intersection([.policy, .systemSleep, .displaySleep, .inactive])
+    return reasons.intersection([.systemSleep, .displaySleep, .battery, .inactive])
   }
 
   package var state: PlaybackState {

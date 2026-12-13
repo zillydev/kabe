@@ -48,11 +48,20 @@ private func payload(_ object: NSObject) throws -> IOSurface {
   defer { try? FileManager.default.removeItem(at: folder) }
   let id = UUID().uuidString
   try await MovieFixture.write(to: folder.appendingPathComponent(id + ".mp4"))
+  let fd = open(folder.path, O_RDONLY)
+  try #require(fd >= 0)
+  defer { close(fd) }
+  try #require(flock(fd, LOCK_EX | LOCK_NB) == 0)
+  let observation = """
+    {"videoID":"\(id)","minimumCoverage":100,"suspended":[]}
+    """
+  try Data(observation.utf8).write(
+    to: folder.appendingPathComponent("desktop.json"), options: .atomic)
   let host = WallpaperHost(directory: folder)
   let key = "wallpaper" as NSString
   let control = folder.appendingPathComponent("control.json")
   let command = """
-    {"id":"sample","video":{"id":"\(id)","container":"mp4","name":"test"},"paused":true}
+    {"id":"sample","video":{"id":"\(id)","container":"mp4","name":"test"}}
     """
   try Data(command.utf8).write(to: control, options: .atomic)
   _ = try host.acquire(key, request: nil)

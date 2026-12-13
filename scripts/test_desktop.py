@@ -1,27 +1,14 @@
 import unittest
 
 from desktop import (
-    COLORS,
     acknowledged,
     check_guest_power,
     check_log,
     check_motion,
-    desktop_samples,
     find_tile,
-    matches,
     matches_pause,
     terminal_icon,
 )
-
-
-class Screen:
-    size = (200, 120)
-
-    def __init__(self, right):
-        self.right = right
-
-    def getpixel(self, xy):
-        return COLORS["coral" if xy[0] < 100 else self.right]
 
 
 class DesktopTests(unittest.TestCase):
@@ -71,8 +58,14 @@ class DesktopTests(unittest.TestCase):
             "playback": {"frames": 12, "rate": 0},
         }
         self.assertTrue(matches_pause(held, request, {"coverage"}))
+        locked_playing = held | {
+            "lockScreenActive": True,
+            "pausedReasons": [],
+            "playback": {"frames": 12, "rate": 1},
+        }
+        self.assertTrue(matches_pause(locked_playing, request, set()))
         for change in (
-            {"pausedReasons": ["user"]},
+            {"pausedReasons": ["battery"]},
             {"minimumCoverage": 89.99},
             {"playback": {"rate": 1, "frames": 12}},
             {"playback": {"rate": 0, "frames": 0}},
@@ -99,7 +92,7 @@ class DesktopTests(unittest.TestCase):
         log = (
             "END - Exporting wallpaper '<ChoiceDescriptor provider=com.zillydev.kabe.wallpaper, "
             "Providing movie thumbnail, Prepared movie snapshot, Encoded snapshot, "
-            "Accepted wallpaper connection, Acquired context, Applied coral, Applied indigo"
+            "Accepted wallpaper connection, Acquired context, Applied video"
         )
         check_log(log)
         with self.assertRaisesRegex(ValueError, "rejected"):
@@ -110,13 +103,10 @@ class DesktopTests(unittest.TestCase):
             check_log(log.replace("Encoded snapshot", ""))
         with self.assertRaisesRegex(ValueError, "wire signature"):
             check_log(log + " received an undecodable message")
-        with self.assertRaisesRegex(ValueError, "Applied indigo"):
-            check_log(log.removesuffix(", Applied indigo"))
+        with self.assertRaisesRegex(ValueError, "Applied video"):
+            check_log(log.removesuffix(", Applied video"))
 
-    def test_picker_thumbnail_is_not_a_desktop(self):
-        preview = Screen("indigo")
-        self.assertIsNone(find_tile(preview))
-
+    def test_picker_tile_matching(self):
         class MovieTile:
             size = (212, 132)
 
@@ -129,17 +119,11 @@ class DesktopTests(unittest.TestCase):
                 }.get(xy, (0, 0, 0))
 
         self.assertEqual(find_tile(MovieTile()), (132, 48))
-        for color in COLORS:
-            self.assertFalse(all(matches(p, color) for p in desktop_samples(preview)))
-        desktop = Screen("coral")
-        self.assertIsNone(find_tile(desktop))
-        self.assertTrue(all(matches(p, "coral") for p in desktop_samples(desktop)))
 
     def test_live_context_and_current_request_required(self):
-        request = {"id": "a", "color": "coral"}
+        request = {"id": "a", "video": {"id": "1"}}
         live = {"pid": 123, "contexts": 1, "request": request}
-        self.assertTrue(acknowledged("coral", request, live))
+        self.assertTrue(acknowledged(request, live))
         for change in ({"contexts": 0}, {"pid": 0}, {"request": {**request, "id": "old"}}):
-            self.assertFalse(acknowledged("coral", request, {**live, **change}))
-        self.assertFalse(acknowledged("indigo", request, live))
-        self.assertFalse(acknowledged("coral", request, {}))
+            self.assertFalse(acknowledged(request, {**live, **change}))
+        self.assertFalse(acknowledged(request, {}))

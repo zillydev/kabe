@@ -18,9 +18,8 @@ import Testing
 
 @Test func powerHoldsComposeWithDesktopPauses() {
   let video = VideoFile(id: "a", container: .mov, name: "m")
-  let play = WallpaperRequest(id: "x", video: video, paused: false)
-  let pause = WallpaperRequest(id: "y", video: video, paused: true)
-  let off = WallpaperRequest(id: "z", video: video, paused: false, powerPolicy: .off)
+  let low = WallpaperRequest(id: "x", video: video)
+  let off = WallpaperRequest(id: "z", video: video, powerPolicy: .off)
   func sample(
     _ source: PowerReading.Source, covered: Bool = false,
     suspended: PauseReasons = [], id: String = "a"
@@ -29,16 +28,14 @@ import Testing
       videoID: id, minimumCoverage: covered ? 90 : 10, suspended: suspended,
       power: PowerReading(source: source, batteryPercent: 19, lowPowerMode: false))
   }
-  #expect(play.pauseReasons(sample(.battery)) == [.battery])
-  #expect(play.samplingInterval(sample(.battery)) == 15)
-  #expect(play.pauseReasons(sample(.battery, id: "stale")).isEmpty)
-  #expect(play.pauseReasons(sample(.battery, covered: true)) == [.battery, .coverage])
-  #expect(play.pauseReasons(sample(.ac, covered: true)) == [.coverage])
-  #expect(play.samplingInterval(sample(.ac, covered: true)) == 1)
+  #expect(low.pauseReasons(sample(.battery)) == [.battery])
+  #expect(low.samplingInterval(sample(.battery)) == 15)
+  #expect(low.pauseReasons(sample(.battery, id: "stale")).isEmpty)
+  #expect(low.pauseReasons(sample(.battery, covered: true)) == [.battery, .coverage])
+  #expect(low.pauseReasons(sample(.ac, covered: true)) == [.coverage])
+  #expect(low.samplingInterval(sample(.ac, covered: true)) == 1)
   #expect(off.pauseReasons(sample(.battery, covered: true)) == [.coverage])
-  #expect(pause.pauseReasons(sample(.battery)) == [.user, .battery])
-  #expect(pause.pauseReasons(sample(.ac)) == [.user])
-  #expect(play.pauseReasons(sample(.ac, suspended: [.locked])) == [.locked])
-  #expect(play.samplingInterval(sample(.battery, suspended: [.displaySleep])) == nil)
-  #expect(play.pauseReasons(sample(.ac)).isEmpty)
+  #expect(low.pauseReasons(sample(.ac, suspended: [.locked])) == [.locked])
+  #expect(low.samplingInterval(sample(.battery, suspended: [.displaySleep])) == nil)
+  #expect(low.pauseReasons(sample(.ac)).isEmpty)
 }

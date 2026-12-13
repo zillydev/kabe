@@ -45,16 +45,17 @@ import Testing
 
 @Test func desktopPausesAreIndependent() {
   let movie = VideoFile(id: "a", container: .mov, name: "m")
-  let play = WallpaperRequest(id: "play", video: movie, paused: false)
-  let pause = WallpaperRequest(id: "pause", video: movie, paused: true, coverageThreshold: 91)
+  let play = WallpaperRequest(id: "play", video: movie)
+  let strict = WallpaperRequest(id: "strict", video: movie, coverageThreshold: 91)
   var flags: PauseReasons = []
   func sample() -> DesktopObservation {
     DesktopObservation(videoID: "a", minimumCoverage: 90, suspended: flags)
   }
   #expect(play.pauseReasons(sample()) == [.coverage])
-  #expect(pause.pauseReasons(sample()) == [.user])
+  #expect(strict.pauseReasons(sample()).isEmpty)
   #expect(play.samplingInterval(sample()) == 1)
-  #expect(pause.samplingInterval(sample()) == 15)
+  flags = [.inactive]
+  #expect(play.samplingInterval(sample()) == 15)
   flags = [.locked, .systemSleep, .displaySleep, .inactive]
   #expect(play.samplingInterval(sample()) == nil)
   flags.remove(.systemSleep)
@@ -62,8 +63,7 @@ import Testing
   #expect(play.samplingInterval(sample()) == nil)
   flags.remove(.locked)
   flags.remove(.inactive)
-  #expect(pause.pauseReasons(sample()) == [.user, .displaySleep])
+  #expect(strict.pauseReasons(sample()) == [.displaySleep])
   let stale = DesktopObservation(videoID: "b", minimumCoverage: 100, suspended: flags)
   #expect(play.pauseReasons(stale).isEmpty)
-  #expect(pause.pauseReasons(stale) == [.user])
 }

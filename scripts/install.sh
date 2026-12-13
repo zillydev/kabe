@@ -4,8 +4,12 @@ set -euo pipefail
 archive=${1:?Pass the locally built Kabe.zip}
 apps="${HOME:?}/Applications"
 destination="$apps/Kabe.app"
-if [[ -L "$apps" || -e "$destination" || -L "$destination" ]]; then
-    echo "Use a real Applications folder and remove any existing Kabe.app before installing." >&2
+if [[ -L "$apps" || -L "$destination" ]]; then
+    echo "Use a real Applications folder and a real Kabe.app bundle before installing." >&2
+    exit 1
+fi
+if [[ -e "$destination" && ! -d "$destination" ]]; then
+    echo "Refusing to replace non-bundle file at $destination." >&2
     exit 1
 fi
 mkdir -p "$apps"
@@ -16,8 +20,35 @@ app="$stage/Kabe.app"
 extension="$app/Contents/Extensions/KabeWallpaperExtension.appex"
 codesign --verify --strict -R='identifier "com.zillydev.kabe.wallpaper"' "$extension"
 codesign --verify --strict --deep -R='identifier "com.zillydev.kabe"' "$app"
-mv -n "$app" "$apps/"
-[[ ! -e "$app" ]] || { echo "Refusing to replace $destination." >&2; exit 1; }
-open -g "$destination"
+
+binary="$destination/Contents/MacOS/Kabe"
+if [[ -d "$destination" && "${KABE_INSTALL_SKIP_LAUNCH:-}" != "1" ]]; then
+    pids=$(ps -ax -o pid=,comm= | awk -v bin="$binary" '$2 == bin { print $1 }')
+    if [[ -n "$pids" ]]; then
+        kill $pids 2>/dev/null || true
+        for ((i=0; i<50; i++)); do
+            alive=$(ps -ax -o pid=,comm= | awk -v bin="$binary" '$2 == bin { print $1 }')
+            [[ -z "$alive" ]] && break
+            sleep 0.1
+        done
+    fi
+fi
+
+previous="$stage/previous.app"
+if [[ -d "$destination" ]]; then
+    mv "$destination" "$previous"
+fi
+if ! mv "$app" "$destination"; then
+    if [[ -d "$previous" ]]; then
+        mv "$previous" "$destination"
+    fi
+    echo "Failed to install $destination." >&2
+    exit 1
+fi
+
+if [[ "${KABE_INSTALL_SKIP_LAUNCH:-}" != "1" ]]; then
+    "$binary" --enable-login
+    open -g "$destination"
+fi
 echo "Installed $destination"
-echo "Run $destination/Contents/MacOS/Kabe --help for playback and login controls."
+echo "Edit ~/.config/kabe/config.json to configure video, coverage_threshold and power_policy."

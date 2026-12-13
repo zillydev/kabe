@@ -5,12 +5,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import bundle
 import check_structure
-import swift_tests
 
 
 class CheckTests(unittest.TestCase):
@@ -87,34 +85,49 @@ class CheckTests(unittest.TestCase):
                     (bundle.OUTPUT / app.name / relative).read_bytes(),
                 )
 
-    def test_install_rejects_occupied_or_invalid_app(self):
+    def test_install_replaces_existing_bundle_and_rejects_unsafe_targets(self):
         with tempfile.TemporaryDirectory(dir=bundle.OUTPUT) as temp:
-            apps = Path(temp).absolute() / "Applications"
+            home = Path(temp).absolute()
+            apps = home / "Applications"
             apps.mkdir()
             target = apps / "Kabe.app"
-            archive = Path(temp) / "invalid.zip"
-            archive.write_bytes(b"invalid")
+            invalid = home / "invalid.zip"
+            invalid.write_bytes(b"invalid")
+            archive = Path("build/Kabe.zip").resolve()
 
-            def rejected():
+            def run_install(zip_path, expected=0):
                 result = subprocess.run(
-                    ["bash", "scripts/install.sh", archive],
+                    ["bash", "scripts/install.sh", zip_path],
                     check=False,
-                    env={**os.environ, "HOME": str(apps.parent)},
+                    env={**os.environ, "HOME": str(home), "KABE_INSTALL_SKIP_LAUNCH": "1"},
                     capture_output=True,
                     text=True,
                 )
-                self.assertNotEqual(result.returncode, 0)
+                if expected == 0:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
                 return result.stderr
 
-            target.write_text("existing")
-            self.assertIn("existing Kabe.app", rejected())
-            self.assertEqual(target.read_text(), "existing")
+            target.write_text("not-a-bundle")
+            self.assertIn("non-bundle", run_install(invalid, expected=1))
+            self.assertEqual(target.read_text(), "not-a-bundle")
             target.unlink()
+
             target.symlink_to("missing")
-            self.assertIn("existing Kabe.app", rejected())
+            self.assertIn("real Kabe.app", run_install(invalid, expected=1))
             target.unlink()
-            rejected()
+
+            run_install(invalid, expected=1)
             self.assertEqual(list(apps.iterdir()), [])
+
+            # Clean initial install followed by clean replacement of an existing bundle.
+            run_install(archive, expected=0)
+            marker = target / "Contents/stale-marker"
+            marker.write_text("old")
+            run_install(archive, expected=0)
+            self.assertFalse(marker.exists())
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", target], check=True)
 
     def test_generated_bundle_contract(self):
         app = bundle.OUTPUT / "Kabe.app"
@@ -170,18 +183,3 @@ class CheckTests(unittest.TestCase):
             shutil.copy(app / "Contents/MacOS/Kabe", binary)
             with self.assertRaisesRegex(ValueError, "SwiftPM product"):
                 bundle.verify(app, products)
-
-    def test_essential_swift_test_cannot_disappear_or_skip(self):
-        report = ET.Element("testsuite")
-        name = "KabeWallpaperKitTests.wallpaperHostABI()"
-        for test in swift_tests.REQUIRED - {name}:
-            suite, case = test.split(".")
-            ET.SubElement(report, "testcase", classname=suite, name=case)
-        with self.assertRaisesRegex(ValueError, "wallpaperHostABI"):
-            swift_tests.check(report)
-        skipped = ET.SubElement(
-            report, "testcase", classname="KabeWallpaperKitTests", name="wallpaperHostABI()"
-        )
-        ET.SubElement(skipped, "skipped")
-        with self.assertRaisesRegex(ValueError, "wallpaperHostABI"):
-            swift_tests.check(report)

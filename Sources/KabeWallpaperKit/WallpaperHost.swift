@@ -8,6 +8,7 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
 
 @MainActor final class WallpaperHost {
   private let directory: URL
+  private let diagnostics: Bool?
   private var renderer: VideoRenderer?
   private var observation: DesktopObservation?
   private var request: WallpaperRequest?
@@ -26,8 +27,15 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
     return host
   }()
 
-  init(directory: URL) {
+  init(directory: URL, diagnostics: Bool? = nil) {
     self.directory = directory
+    self.diagnostics = diagnostics
+  }
+
+  private var diagnosticsEnabled: Bool {
+    if let diagnostics { return diagnostics }
+    return FileManager.default.fileExists(
+      atPath: directory.appendingPathComponent("diagnostics").path)
   }
 
   private func key(_ id: NSObject?) throws -> String {
@@ -109,8 +117,12 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
     if let url, !surfaces.isEmpty {
       if renderer == nil {
         do {
-          renderer = try VideoRenderer(url: url) { [weak self] in
-            Task { @MainActor in self?.publishStatus() }
+          if diagnosticsEnabled {
+            renderer = try VideoRenderer(url: url) { [weak self] in
+              Task { @MainActor in self?.publishStatus() }
+            }
+          } else {
+            renderer = try VideoRenderer(url: url)
           }
         } catch {
           log.error("Video clock: \(error.localizedDescription, privacy: .public)")
@@ -129,7 +141,7 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
   }
 
   private func publishStatus() {
-    guard let request else { return }
+    guard diagnosticsEnabled, let request else { return }
     let status = WallpaperStatus(
       pid: getpid(), request: request, contexts: surfaces.count, playback: renderer?.status,
       observation: observation)

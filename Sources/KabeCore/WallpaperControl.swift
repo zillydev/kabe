@@ -15,11 +15,20 @@ package struct VideoFile: Codable, Equatable, Sendable {
   package let id: String
   package let container: Container
   package let name: String
+  package let sourcePath: String?
+  package let sourceSize: Int64?
+  package let sourceModified: Double?
 
-  package init(id: String, container: Container, name: String) {
+  package init(
+    id: String, container: Container, name: String, sourcePath: String? = nil,
+    sourceSize: Int64? = nil, sourceModified: Double? = nil
+  ) {
     self.id = id
     self.container = container
     self.name = name
+    self.sourcePath = sourcePath
+    self.sourceSize = sourceSize
+    self.sourceModified = sourceModified
   }
 
   package var posterFilename: String? { filename.map { $0 + ".png" } }
@@ -39,13 +48,12 @@ package struct WallpaperRequest: Codable, Equatable, Sendable {
   package let id: String
   package let color: ProbeColor?
   package let video: VideoFile?
-  package let paused: Bool
   package let coverageThreshold: Int
   package let powerPolicy: PowerPolicy
 
   package func pauseReasons(_ observation: DesktopObservation?) -> PauseReasons {
     guard let video else { return [] }
-    var reasons: PauseReasons = paused ? [.user] : []
+    var reasons: PauseReasons = []
     if let observation, observation.videoID == video.id {
       reasons.formUnion(observation.suspended)
       if let power = observation.power, powerPolicy.pauses(power) { reasons.insert(.battery) }
@@ -68,18 +76,15 @@ package struct WallpaperRequest: Codable, Equatable, Sendable {
     self.id = id
     self.color = color
     video = nil
-    paused = false
   }
 
   package init(
-    id: String, video: VideoFile, paused: Bool, coverageThreshold: Int = 90,
-    powerPolicy: PowerPolicy = .low
+    id: String, video: VideoFile, coverageThreshold: Int = 90, powerPolicy: PowerPolicy = .low
   ) {
     self.powerPolicy = powerPolicy
     self.coverageThreshold = coverageThreshold
     self.id = id
     self.video = video
-    self.paused = paused
     color = nil
   }
 
@@ -88,11 +93,10 @@ package struct WallpaperRequest: Codable, Equatable, Sendable {
     id = try fields.decode(String.self, forKey: .id)
     color = try fields.decodeIfPresent(ProbeColor.self, forKey: .color)
     video = try fields.decodeIfPresent(VideoFile.self, forKey: .video)
-    paused = try fields.decodeIfPresent(Bool.self, forKey: .paused) ?? false
     powerPolicy = try fields.decodeIfPresent(PowerPolicy.self, forKey: .powerPolicy) ?? .low
     coverageThreshold = try fields.decodeIfPresent(Int.self, forKey: .coverageThreshold) ?? 90
     guard (1...100).contains(coverageThreshold),
-      (color != nil && video == nil && !paused) || (color == nil && video?.filename != nil)
+      (color != nil && video == nil) || (color == nil && video?.filename != nil)
     else {
       throw DecodingError.dataCorrupted(
         .init(

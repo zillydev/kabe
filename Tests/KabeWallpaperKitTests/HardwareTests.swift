@@ -81,7 +81,7 @@ private let hardwareReport = ProcessInfo.processInfo.environment["KABE_HARDWARE_
 
   let playing = try await measure(9)
   try #require(playing.loops >= 2 && playing.frames >= 210)
-  renderer.configure([layer], reasons: [.user])
+  renderer.configure([layer], reasons: [.coverage])
   let paused = try await measure(4)
   try #require(paused.frames == 0 && paused.mediaSeconds == 0)
   renderer.configure([layer], reasons: [])

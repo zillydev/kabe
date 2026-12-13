@@ -12,6 +12,11 @@ extension WindowRect {
 @MainActor final class DesktopMonitor: NSObject {
   private static var instance: DesktopMonitor?
   private let directory: URL
+  private let configURL: URL
+  private let notify: Bool
+  private var watcher: ConfigWatcher?
+  private var syncInFlight = false
+  private var syncPending = false
   private var control: WallpaperRequest?
   private var power: PowerReading?
   private var suspended: PauseReasons = []
@@ -20,8 +25,10 @@ extension WindowRect {
   private var timer: Timer?
   private let log = Logger(subsystem: "com.zillydev.kabe", category: "desktop")
 
-  private init(directory: URL) {
+  private init(directory: URL, configURL: URL, notify: Bool) {
     self.directory = directory
+    self.configURL = configURL
+    self.notify = notify
   }
 
   private static func acquire(_ directory: URL) throws -> FileHandle? {
@@ -33,23 +40,11 @@ extension WindowRect {
     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
   }
 
-  static func launchIfNeeded(in directory: URL) async throws {
-    guard Bundle.main.bundleURL.pathExtension == "app",
-      let lock = try acquire(directory)
-    else { return }
-    try lock.close()
-    let configuration = NSWorkspace.OpenConfiguration()
-    configuration.activates = false
-    configuration.createsNewApplicationInstance = true
-    try await NSWorkspace.shared.openApplication(
-      at: Bundle.main.bundleURL, configuration: configuration)
-  }
-
-  static func run(in directory: URL) throws {
+  static func run(in directory: URL, configURL: URL, notify: Bool) throws {
     guard let lock = try acquire(directory) else { return }
     defer { try? lock.close() }
     let app = NSApplication.shared
-    let monitor = DesktopMonitor(directory: directory)
+    let monitor = DesktopMonitor(directory: directory, configURL: configURL, notify: notify)
     instance = monitor
     monitor.observe()
     app.run()
@@ -98,7 +93,33 @@ extension WindowRect {
       if session["kCGSSessionOnConsoleKey"] as? Bool == false { suspended.insert(.inactive) }
     }
     if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { suspended.insert(.displaySleep) }
+    watcher = ConfigWatcher(configURL: configURL) { [weak self] in self?.syncConfig() }
     readControl()
+    syncConfig()
+  }
+
+  private func syncConfig() {
+    if syncInFlight {
+      syncPending = true
+      return
+    }
+    syncInFlight = true
+    let configURL = self.configURL
+    let directory = self.directory
+    let notify = self.notify
+    Task {
+      do {
+        _ = try await ConfigSync.sync(configURL: configURL, directory: directory, notify: notify)
+      } catch {
+        log.error("Config sync: \(error.localizedDescription, privacy: .public)")
+      }
+      syncInFlight = false
+      readControl()
+      if syncPending {
+        syncPending = false
+        syncConfig()
+      }
+    }
   }
 
   private func readControl() {
@@ -180,9 +201,11 @@ extension WindowRect {
         try JSONEncoder().encode(observation).write(
           to: directory.appendingPathComponent("desktop.json"), options: .atomic)
         last = observation
-        CFNotificationCenterPostNotification(
-          CFNotificationCenterGetDarwinNotifyCenter(),
-          CFNotificationName(DesktopObservation.notification as CFString), nil, nil, true)
+        if notify {
+          CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(DesktopObservation.notification as CFString), nil, nil, true)
+        }
       } catch {
         log.error("Desktop observation: \(error.localizedDescription, privacy: .public)")
       }

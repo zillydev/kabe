@@ -21,7 +21,6 @@ from desktop import (
     check_motion,
     desktop_samples,
     find_tile,
-    matches,
     matches_pause,
     terminal_icon,
 )
@@ -195,7 +194,7 @@ def start(client, share, output):
                 status = read_json(share / "status.json")
                 return (
                     status
-                    and acknowledged(None, request, status)
+                    and acknowledged(request, status)
                     and status.get("playback", {}).get("frames")
                 )
 
@@ -212,49 +211,24 @@ def start(client, share, output):
     raise RuntimeError("Kabe thumbnail missing from guest Wallpaper settings")
 
 
-def check_color(client, share, output, color):
-    request = wait(color, lambda: read_json(share / f"{color}.request"))
-
-    def live():
-        status = read_json(share / "status.json")
-        if status and acknowledged(color, request, status):
-            return status
-
-    status = wait(f"live {color} acknowledgment", live)
-
-    def desktop():
-        screen = capture(client, output / f"{color}.png")
-        pixels = desktop_samples(screen)
-        if all(matches(pixel, color) for pixel in pixels):
-            return pixels
-
-    pixels = wait(f"{color} desktop pixels", desktop, 15)
-    result = f"{color} {status}, sampled RGB {pixels}"
-    print(result, flush=True)
-    with (output / "samples.log").open("a") as log:
-        print(result, file=log)
-    (share / f"{color}.seen").touch()
-
-
 def check_movie(client, share, output):
     log = output / "samples.log"
+    request = wait("play", lambda: read_json(share / "play.request"))
+    if not request.get("video"):
+        raise ValueError("Unexpected play request")
 
-    def command(step):
-        request = wait(step, lambda: read_json(share / f"{step}.request"))
-        if not request.get("video") or request["paused"] != (step == "pause"):
-            raise ValueError(f"Unexpected {step} request")
+    def playing():
+        status = read_json(share / "status.json")
+        if not status or not acknowledged(request, status):
+            return None
+        state = status.get("playback", {})
+        if state.get("error"):
+            raise RuntimeError(state["error"])
+        if state.get("frames") and state.get("rate") == 1:
+            return status
 
-        def current():
-            status = read_json(share / "status.json")
-            if not status or not acknowledged(None, request, status):
-                return None
-            state = status.get("playback", {})
-            if state.get("error"):
-                raise RuntimeError(state["error"])
-            if state.get("frames") and state.get("rate") == int(step != "pause"):
-                return status
-
-        return wait(f"live {step}", current)
+    wait("live play", playing)
+    time.sleep(0.25)
 
     def frame(name):
         pixels = desktop_samples(capture(client, output / f"{name}.png"))
@@ -263,8 +237,6 @@ def check_movie(client, share, output):
             print(name, state, pixels, file=file)
         return pixels
 
-    playing = command("play")
-    time.sleep(0.25)
     samples = []
     for i in range(32):
         samples.append(frame(f"movie-{i:02d}"))
@@ -279,33 +251,8 @@ def check_movie(client, share, output):
     if not lead or lead <= 0:
         raise ValueError(f"First frame missed the loop boundary. Queue lead was {lead} seconds")
     check_motion(samples)
+    print(f"Playback verified over {len(samples)} desktop frames including loop wrap")
     (share / "play.seen").touch()
-    paused = command("pause")
-    time.sleep(0.25)
-    still = frame("paused")
-    time.sleep(1.1)
-    # A still desktop may have no new VNC framebuffer until the menu clock changes.
-    client.mouseMove(102, 1470)
-    if frame("held") != still or read_json(share / "status.json") != paused:
-        raise ValueError("The desktop, playback clock and decoder must hold during pause")
-    client.mouseMove(400, 400)
-    (share / "pause.seen").touch()
-    resumed = command("resume")
-    if any(status["pid"] != playing["pid"] for status in (paused, resumed)):
-        raise ValueError("Playback restarted in a different process")
-    if resumed["playback"]["seconds"] < paused["playback"]["seconds"]:
-        raise ValueError("Resume reset the playhead")
-
-    def moving():
-        current = frame("resumed")
-        state = read_json(share / "status.json")["playback"]
-        return (
-            state["frames"] > paused["playback"]["frames"] and abs(current[2][1] - still[2][1]) > 25
-        )
-
-    wait("moving desktop after resume", moving, 8)
-    print(f"Playback verified over {len(samples)} desktop frames, including loop, pause and resume")
-    (share / "resume.seen").touch()
 
 
 def check_automatic(client, share, output):
@@ -318,10 +265,6 @@ def check_automatic(client, share, output):
         ("off", set()),
         ("low", set()),
         ("cover", {"coverage"}),
-        ("manual", {"coverage", "user"}),
-        ("expose", {"user"}),
-        ("restart", set()),
-        ("cover2", {"coverage"}),
         ("uncover", set()),
     ]:
         request = wait(step, lambda step=step: read_json(share / f"{step}.request"))
@@ -341,9 +284,7 @@ def check_automatic(client, share, output):
         with log.open("a") as file:
             print(step, current, file=file)
         print(step, current["pausedReasons"], current["minimumCoverage"], flush=True)
-        # Adding a manual pause under the same window does not repaint the guest.
-        if step != "manual":
-            pixels = desktop_samples(capture(client, output / f"{step}.png"))
+        pixels = desktop_samples(capture(client, output / f"{step}.png"))
         time.sleep(1.2)
         later = read_json(share / "status.json")
         if not matches_pause(later, request, reasons):
@@ -351,8 +292,6 @@ def check_automatic(client, share, output):
         if reasons:
             if later["playback"] != current["playback"]:
                 raise ValueError(f"Clock or decoder advanced during {step}")
-            if "user" in reasons and previous["playback"] != current["playback"]:
-                raise ValueError("Changing overlapping pause reasons must keep the same frame")
         else:
             after = desktop_samples(capture(client, output / f"{step}-moving.png"))
             if later["playback"]["frames"] <= current["playback"]["frames"] or after == pixels:
@@ -366,13 +305,13 @@ def check_automatic(client, share, output):
         ("wake", {"locked"}),
     ]:
         request = wait(step, lambda step=step: read_json(share / f"{step}.request"))
-        if not request.get("paused") or request["video"] != previous["request"]["video"]:
-            raise ValueError("Keep a manual desktop pause throughout the lock test")
+        if request["video"] != previous["request"]["video"]:
+            raise ValueError("Keep the same movie throughout the lock test")
         if step == "lock":
             wait(
-                "manual desktop pause",
+                "coverage pause before lock",
                 lambda request=request: matches_pause(
-                    read_json(share / "status.json"), request, {"user"}
+                    read_json(share / "status.json"), request, {"coverage"}
                 ),
             )
             click(client, 50, 30)
@@ -434,8 +373,6 @@ def run(share, output):
     with guest() as (name, env):
         with boot(name, env, share, output) as client:
             start(client, share, output)
-            check_color(client, share, output, "coral")
-            check_color(client, share, output, "indigo")
             check_movie(client, share, output)
             check_automatic(client, share, output)
             wait("guest logs", lambda: completed(share))
@@ -453,7 +390,7 @@ def run(share, output):
             icon = wait("Terminal in the Dock after sign-in", signed_in, 90)
             launch_script(client, icon)
             wait("login verification", lambda: completed(share))
-            print("Verified companion launch and login opt-out", flush=True)
+            print("Verified automatic companion launch at login", flush=True)
 
 
 if __name__ == "__main__":

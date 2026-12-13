@@ -1,20 +1,13 @@
 """Acceptance checks shared by the VM driver and its negative tests."""
 
-COLORS = {"coral": (244, 96, 78), "indigo": (68, 64, 200)}
 
-
-def acknowledged(color, request, status):
+def acknowledged(request, status):
     return (
-        request.get("color") == color
-        and bool(request.get("id"))
+        bool(request.get("id"))
         and status.get("request") == request
         and status.get("contexts", 0) > 0
         and status.get("pid", 0) > 0
     )
-
-
-def matches(pixel, color):
-    return all(abs(channel - expected) <= 12 for channel, expected in zip(pixel, COLORS[color]))
 
 
 def desktop_samples(screen):
@@ -71,8 +64,7 @@ def check_log(log):
         "END - Exporting wallpaper '<ChoiceDescriptor provider=com.zillydev.kabe.wallpaper,",
         "Accepted wallpaper connection",
         "Acquired context",
-        "Applied coral",
-        "Applied indigo",
+        "Applied video",
     ):
         if message not in log:
             raise ValueError(f"Missing extension evidence for {message}")
@@ -96,11 +88,15 @@ def check_motion(samples):
 
 def matches_pause(status, request, reasons):
     playback = status.get("playback") or {}
+    locked = bool(status.get("lockScreenActive"))
+    coverage_ok = locked or (
+        ("coverage" in reasons) == (status["minimumCoverage"] >= request["coverageThreshold"])
+    )
     return (
-        acknowledged(None, request, status)
+        acknowledged(request, status)
         and "minimumCoverage" in status
         and set(status.get("pausedReasons", [])) == set(reasons)
-        and ("coverage" in reasons) == (status["minimumCoverage"] >= request["coverageThreshold"])
+        and coverage_ok
         and playback.get("rate") == int(not reasons)
         and playback.get("frames", 0) > 0
         and not playback.get("error")

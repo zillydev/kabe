@@ -6,12 +6,9 @@ What changed in each release, written for people using the app. Build-time detai
 
 ## Unreleased
 
-- Install Kabe in your Applications folder. Choose whether the silent companion starts at sign-in with `Kabe login on`, `Kabe login off` and `Kabe login status`.
-
-- Kabe pauses in Low Power Mode or below 20% while running on battery. You can choose to pause every time you unplug or turn power-based pauses off. Playback status shows the power source, available charge and Low Power Mode.
-
+- Install or update Kabe in `~/Applications` with `make install`, which cleanly replaces any existing bundle and enables launch at login automatically.
+- Configure Kabe live through `~/.config/kabe/config.json` (`video`, `coverage_threshold`, and `power_policy`) with no Dock icon, menu bar item, or CLI.
+- Play a local MP4, MOV or M4V as a silent looping desktop and Lock Screen wallpaper with automatic window-coverage, battery/Low Power Mode, and sleep suspension.
+- Keep battery and Low Power Mode pauses enforced on the Lock Screen while playing through desktop window coverage.
 - See the selected movie in Wallpaper settings and the current frame when macOS requests a still.
-- Play the movie on the awake Lock Screen and keep your desktop pause settings for unlock.
-- Pause automatically when windows cover the desktop or the display or system sleeps. Adjust the coverage threshold and see what is holding playback. A manual pause stays in effect on the desktop until you resume.
-
-- Play a local MP4, MOV or M4V as a silent looping desktop wallpaper. Pause, resume and check playback progress from the command line.
+- Eliminate background `status.json` disk writes during normal playback.

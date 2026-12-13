@@ -34,7 +34,7 @@ import Testing
     UUID().uuidString + ".mp4")
   defer { try? FileManager.default.removeItem(at: url) }
   try await MovieFixture.write(to: url)
-  let renderer = try VideoRenderer(url: url) {}
+  let renderer = try VideoRenderer(url: url)
   defer { renderer.stop() }
   let surface = try RemoteSurface(destination: Destination(request: nil))
   let layer = surface.displayLayer(clock: renderer.clock)
@@ -50,7 +50,7 @@ import Testing
   #expect(Double(playing.frames) / 24 - playing.seconds < 0.30)
   let lead = try #require(playing.minimumLoopLeadSeconds)
   #expect(lead > 0 && lead <= 0.24)
-  renderer.configure([layer], reasons: [.user])
+  renderer.configure([layer], reasons: [.coverage])
   let frozen = renderer.status
   let visible = try #require(renderer.snapshotFrame)
   #expect(visible.time.seconds <= frozen.seconds)
@@ -65,7 +65,7 @@ import Testing
   renderer.configure([layer], reasons: [])
   try await waitFor { renderer.status.frames > frozen.frames }
   #expect(renderer.status.seconds > frozen.seconds)
-  renderer.configure([layer], reasons: [.user])
+  renderer.configure([layer], reasons: [.coverage])
   renderer.stop()
   let end = renderer.status
   try await Task.sleep(for: .milliseconds(80))
@@ -74,12 +74,31 @@ import Testing
   #expect(renderer.snapshotFrame == nil)
 }
 
+@Test @MainActor func normalPlaybackWritesNoStatusFile() async throws {
+  try #require(WallpaperFramework.loadError == nil)
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let id = UUID().uuidString
+  try await MovieFixture.write(to: directory.appendingPathComponent(id + ".mp4"))
+  let control = directory.appendingPathComponent("control.json")
+  let status = directory.appendingPathComponent("status.json")
+  let message = #"{"id":"play","video":{"id":"\#(id)","container":"mp4","name":"movie.mp4"}}"#
+  try Data(message.utf8).write(to: control, options: .atomic)
+  let host = WallpaperHost(directory: directory)
+  _ = try host.acquire("desktop" as NSString, request: nil)
+  try await Task.sleep(for: .milliseconds(700))
+  #expect(!FileManager.default.fileExists(atPath: status.path))
+  try host.invalidate("desktop" as NSString)
+  #expect(!FileManager.default.fileExists(atPath: status.path))
+}
+
 @Test @MainActor func wallpaperVideoLifecycle() async throws {
   try #require(WallpaperFramework.loadError == nil)
   let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
   defer { try? FileManager.default.removeItem(at: directory) }
-  let host = WallpaperHost(directory: directory)
+  let host = WallpaperHost(directory: directory, diagnostics: true)
   let control = directory.appendingPathComponent("control.json")
   let status = directory.appendingPathComponent("status.json")
   func read() throws -> [String: Any] {
@@ -87,7 +106,7 @@ import Testing
   }
   func play(_ file: String) throws {
     let message = """
-      {"id":"play","video":{"id":"\(file)","container":"mp4","name":"movie.mp4"},"paused":false}
+      {"id":"play","video":{"id":"\(file)","container":"mp4","name":"movie.mp4"}}
       """
     try Data(message.utf8).write(to: control, options: .atomic)
     host.refresh()
@@ -145,6 +164,9 @@ import Testing
   #expect(sleeping["seconds"] as? Double == held["seconds"] as? Double)
   #expect(try read()["pausedReasons"] as? [String] == ["displaySleep"])
   try observe(["locked"], percent: 95, power: lowBattery)
+  #expect(try (read()["playback"] as? [String: Any])?["rate"] as? Double == 0)
+  #expect(try read()["pausedReasons"] as? [String] == ["battery"])
+  try observe(["locked"], percent: 95)
   #expect(try (read()["playback"] as? [String: Any])?["rate"] as? Double == 1)
   #expect(try read()["pausedReasons"] as? [String] == [])
   try observe([], percent: 95, power: lowBattery)
