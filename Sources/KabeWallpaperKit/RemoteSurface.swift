@@ -4,29 +4,40 @@ import CoreGraphics
 import Foundation
 import KabeCore
 import QuartzCore
+import os
+
+private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "surface")
 
 struct Destination {
   let size: CGSize
   let scale: CGFloat
   let display: CGDirectDisplayID
 
+  init(size: CGSize, scale: CGFloat, display: CGDirectDisplayID = CGMainDisplayID()) {
+    self.size = size
+    self.scale = scale
+    self.display = display
+  }
+
   init(request: NSObject?) {
     let displayID = CGMainDisplayID()
     let inner = request.flatMap { Mirror(reflecting: $0).children.first?.value }
     let destination = inner.flatMap { Mirror(reflecting: $0).descendant("destination") }
     let fields = destination.map { Mirror(reflecting: $0) }
-    display = fields?.descendant("directDisplayID") as? UInt32 ?? displayID
-    let requested = fields?.descendant("size") as? CGSize ?? .zero
+    let extractedDisplay = fields?.descendant("directDisplayID") as? UInt32
+    let requestedSize = fields?.descendant("size") as? CGSize
+    let extractedScale = fields?.descendant("scaleFactor") as? CGFloat
+    if let request,
+      extractedDisplay == nil || requestedSize == nil || extractedScale == nil
+    {
+      log.warning(
+        "Unexpected destination fields on \(NSStringFromClass(type(of: request)), privacy: .public); falling back to main display defaults"
+      )
+    }
+    display = extractedDisplay ?? displayID
+    let requested = requestedSize ?? .zero
     size = requested.width > 0 && requested.height > 0 ? requested : CGDisplayBounds(display).size
-    scale = fields?.descendant("scaleFactor") as? CGFloat ?? 1
-  }
-}
-
-extension ProbeColor {
-  var cgColor: CGColor {
-    let (r, g, b) = rgb
-    return CGColor(
-      srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1)
+    scale = extractedScale ?? 1
   }
 }
 
@@ -35,22 +46,46 @@ extension ProbeColor {
   let layer = CALayer()
   let id: UInt32
   private var video: AVSampleBufferDisplayLayer?
+  private var videoTransform = CGAffineTransform.identity
 
-  func displayLayer(clock: CMTimebase) -> AVSampleBufferDisplayLayer {
-    if let video { return video }
+  func displayLayer(clock: CMTimebase, transform: CGAffineTransform = .identity)
+    -> AVSampleBufferDisplayLayer
+  {
+    videoTransform = transform
+    if let video {
+      layoutVideo(video)
+      return video
+    }
     let display = AVSampleBufferDisplayLayer()
     display.controlTimebase = clock
     display.videoGravity = .resizeAspectFill
-    display.frame = layer.bounds
-    display.contentsScale = layer.contentsScale
+    layoutVideo(display)
     layer.addSublayer(display)
     video = display
     return display
   }
 
+  func setVideoTransform(_ transform: CGAffineTransform) {
+    videoTransform = transform
+    if let video { layoutVideo(video) }
+  }
+
+  private func layoutVideo(_ display: AVSampleBufferDisplayLayer) {
+    display.setAffineTransform(videoTransform)
+    let swapped = abs(videoTransform.b) > abs(videoTransform.a)
+    display.bounds = CGRect(
+      origin: .zero,
+      size: swapped
+        ? CGSize(width: layer.bounds.height, height: layer.bounds.width)
+        : layer.bounds.size)
+    display.position = CGPoint(x: layer.bounds.midX, y: layer.bounds.midY)
+    display.contentsScale = layer.contentsScale
+  }
+
   func clearVideo() {
     video?.removeFromSuperlayer()
     video = nil
+    videoTransform = .identity
   }
 
   init(destination: Destination) throws {
@@ -80,8 +115,7 @@ extension ProbeColor {
   func resize(_ destination: Destination) {
     layer.frame = CGRect(origin: .zero, size: destination.size)
     layer.contentsScale = destination.scale
-    video?.frame = layer.bounds
-    video?.contentsScale = destination.scale
+    if let video { layoutVideo(video) }
   }
 
   func reply() throws -> NSObject {

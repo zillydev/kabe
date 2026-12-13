@@ -2,74 +2,99 @@
 import Foundation
 import os
 
-// NSXPC matches the framework’s concrete reply classes against Objective-C id.
-private typealias Response = @Sendable (Any?, NSError?) -> Void
-private typealias Completion = @Sendable (NSError?) -> Void
+private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "connection")
 
-@objc private protocol WallpaperRequests {
+// NSXPC matches the framework’s concrete reply classes against Objective-C id.
+typealias XPCResponse = @Sendable (Any?, NSError?) -> Void
+typealias XPCCompletion = @Sendable (NSError?) -> Void
+
+@objc protocol WallpaperRequests {
   @objc(acquireWithId:request:reply:)
-  func acquire(_ id: sending NSObject?, _ request: sending NSObject?, reply: @escaping Response)
+  func acquire(_ id: sending NSObject?, _ request: sending NSObject?, reply: @escaping XPCResponse)
   @objc(updateWithId:request:reply:)
-  func update(_ id: sending NSObject?, _ request: sending NSObject?, reply: @escaping Completion)
+  func update(_ id: sending NSObject?, _ request: sending NSObject?, reply: @escaping XPCCompletion)
   @objc(invalidateWithId:reply:)
-  func invalidate(_ id: sending NSObject?, reply: @escaping Completion)
+  func invalidate(_ id: sending NSObject?, reply: @escaping XPCCompletion)
   @objc(snapshotWithId:reply:)
-  func snapshot(_ id: sending NSObject?, reply: @escaping Response)
+  func snapshot(_ id: sending NSObject?, reply: @escaping XPCResponse)
   @objc(provideSettingsViewModelsWithContentTypes:reply:)
-  func settings(_ types: NSObject?, reply: @escaping Response)
+  func settings(_ types: NSObject?, reply: @escaping XPCResponse)
   @objc(selectedChoicesDidChangeFor:reply:)
-  func selected(_ choices: NSObject?, reply: @escaping Completion)
+  func selected(_ choices: NSObject?, reply: @escaping XPCCompletion)
   @objc(isChoiceDownloadedWith:reply:)
-  func downloaded(_ id: sending NSObject?, reply: @escaping Response)
+  func downloaded(_ id: sending NSObject?, reply: @escaping XPCResponse)
   @objc(handleNotificationWithNamed:reply:)
-  func notification(_ name: NSObject?, reply: @escaping Completion)
+  func notification(_ name: NSObject?, reply: @escaping XPCCompletion)
 }
 
-private final class WallpaperConnection: NSObject, WallpaperRequests {
-  fileprivate func acquire(
-    _ id: sending NSObject?, _ request: sending NSObject?, reply: @escaping Response
+final class WallpaperConnection: NSObject, WallpaperRequests, @unchecked Sendable {
+  private let hostProvider: @MainActor @Sendable () -> WallpaperHost
+
+  init(hostProvider: @escaping @MainActor @Sendable () -> WallpaperHost = { .shared }) {
+    self.hostProvider = hostProvider
+  }
+
+  // Dispatch onto the serial main queue directly so XPC messages preserve FIFO order.
+  private func onMain(_ work: @escaping @MainActor @Sendable (WallpaperHost) -> Void) {
+    let provider = hostProvider
+    DispatchQueue.main.async {
+      MainActor.assumeIsolated {
+        work(provider())
+      }
+    }
+  }
+
+  func acquire(
+    _ id: sending NSObject?, _ request: sending NSObject?, reply: @escaping XPCResponse
   ) {
-    Task { @MainActor in
-      do { reply(try WallpaperHost.shared.acquire(id, request: request), nil) } catch {
+    nonisolated(unsafe) let boxID = id
+    nonisolated(unsafe) let boxRequest = request
+    onMain { host in
+      do { reply(try host.acquire(boxID, request: boxRequest), nil) } catch {
         reply(nil, error as NSError)
       }
     }
   }
 
-  fileprivate func update(
-    _ id: sending NSObject?, _ request: sending NSObject?, reply: @escaping Completion
+  func update(
+    _ id: sending NSObject?, _ request: sending NSObject?, reply: @escaping XPCCompletion
   ) {
-    Task { @MainActor in
+    nonisolated(unsafe) let boxID = id
+    nonisolated(unsafe) let boxRequest = request
+    onMain { host in
       do {
-        try WallpaperHost.shared.update(id, request: request)
+        try host.update(boxID, request: boxRequest)
         reply(nil)
       } catch { reply(error as NSError) }
     }
   }
 
-  fileprivate func invalidate(_ id: sending NSObject?, reply: @escaping Completion) {
-    Task { @MainActor in
+  func invalidate(_ id: sending NSObject?, reply: @escaping XPCCompletion) {
+    nonisolated(unsafe) let boxID = id
+    onMain { host in
       do {
-        try WallpaperHost.shared.invalidate(id)
+        try host.invalidate(boxID)
         reply(nil)
       } catch { reply(error as NSError) }
     }
   }
 
-  fileprivate func settings(_ types: NSObject?, reply: @escaping Response) {
-    Task { @MainActor in
-      do { reply(try WallpaperHost.shared.picker(), nil) } catch { reply(nil, error as NSError) }
+  func settings(_ types: NSObject?, reply: @escaping XPCResponse) {
+    onMain { host in
+      do { reply(try host.picker(), nil) } catch { reply(nil, error as NSError) }
     }
   }
 
-  fileprivate func selected(_ choices: NSObject?, reply: @escaping Completion) { reply(nil) }
-  fileprivate func notification(_ name: NSObject?, reply: @escaping Completion) { reply(nil) }
-  fileprivate func downloaded(_ id: sending NSObject?, reply: @escaping Response) {
+  func selected(_ choices: NSObject?, reply: @escaping XPCCompletion) { reply(nil) }
+  func notification(_ name: NSObject?, reply: @escaping XPCCompletion) { reply(nil) }
+  func downloaded(_ id: sending NSObject?, reply: @escaping XPCResponse) {
     reply(NSNumber(value: true), nil)
   }
-  fileprivate func snapshot(_ id: sending NSObject?, reply: @escaping Response) {
-    Task { @MainActor in
-      do { reply(try WallpaperHost.shared.snapshot(id), nil) } catch {
+
+  func snapshot(_ id: sending NSObject?, reply: @escaping XPCResponse) {
+    nonisolated(unsafe) let boxID = id
+    onMain { host in
+      do { reply(try host.snapshot(boxID), nil) } catch {
         reply(nil, error as NSError)
       }
     }
@@ -115,7 +140,6 @@ extension WallpaperFramework {
   }
 
   package static func accept(_ connection: NSXPCConnection) -> Bool {
-    let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "connection")
     do {
       connection.exportedInterface = try interface()
       connection.exportedObject = WallpaperConnection()

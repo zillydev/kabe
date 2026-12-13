@@ -2,6 +2,9 @@ import AVFoundation
 import Foundation
 import ImageIO
 import KabeCore
+import os
+
+private let configLog = Logger(subsystem: "com.zillydev.kabe", category: "config")
 
 enum ConfigError: String, LocalizedError {
   case invalidMovie = "Choose a readable MP4, M4V or MOV with a video track."
@@ -39,6 +42,40 @@ enum ConfigSync {
   private static func removeSelection(_ file: VideoFile, in directory: URL) {
     for name in [file.filename, file.posterFilename].compactMap({ $0 }) {
       try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+    }
+  }
+
+  private static func copyFile(from source: URL, to destination: URL) async throws {
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      DispatchQueue.global(qos: .utility).async {
+        do {
+          try FileManager.default.copyItem(at: source, to: destination)
+          continuation.resume()
+        } catch {
+          continuation.resume(throwing: error)
+        }
+      }
+    }
+  }
+
+  private static func acquireSyncLock(in directory: URL) async throws -> FileHandle {
+    let lockURL = directory.appendingPathComponent(".sync.lock")
+    return try await withCheckedThrowingContinuation { continuation in
+      DispatchQueue.global(qos: .utility).async {
+        let fd = open(lockURL.path, O_CREAT | O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+          continuation.resume(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+          return
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        if flock(fd, LOCK_EX) == 0 {
+          continuation.resume(returning: handle)
+        } else {
+          let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+          try? handle.close()
+          continuation.resume(throwing: err)
+        }
+      }
     }
   }
 
@@ -105,7 +142,7 @@ enum ConfigSync {
       throw ConfigError.invalidMovie
     }
     let staged = directory.appendingPathComponent(filename)
-    try FileManager.default.copyItem(at: source.url, to: staged)
+    try await copyFile(from: source.url, to: staged)
     do {
       let asset = AVURLAsset(url: staged)
       guard try await asset.loadTracks(withMediaType: .video).first != nil,
@@ -121,6 +158,9 @@ enum ConfigSync {
 
   @discardableResult
   static func sync(configURL: URL, directory: URL, notify: Bool) async throws -> WallpaperRequest? {
+    guard FileManager.default.fileExists(atPath: configURL.path) else { return nil }
+    let syncLock = try await acquireSyncLock(in: directory)
+    defer { try? syncLock.close() }
     guard FileManager.default.fileExists(atPath: configURL.path) else { return nil }
     let config = try JSONDecoder().decode(UserConfig.self, from: Data(contentsOf: configURL))
     let source = try inspect(config.video)
@@ -178,7 +218,13 @@ enum ConfigSync {
     self.configURL = configURL
     self.onChange = onChange
     let parent = configURL.deletingLastPathComponent()
-    try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+    do {
+      try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+    } catch {
+      configLog.error(
+        "Unable to create config directory \(parent.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+      )
+    }
     watchDirectory(parent)
     watchFile()
   }
@@ -194,7 +240,11 @@ enum ConfigSync {
 
   private func watchDirectory(_ parent: URL) {
     let fd = open(parent.path, O_EVTONLY | O_CLOEXEC)
-    guard fd >= 0 else { return }
+    guard fd >= 0 else {
+      configLog.error(
+        "Unable to watch config directory \(parent.path, privacy: .public): errno=\(errno)")
+      return
+    }
     let source = DispatchSource.makeFileSystemObjectSource(
       fileDescriptor: fd, eventMask: [.write, .rename, .delete, .attrib, .link], queue: .main)
     source.setEventHandler { [weak self] in
@@ -224,7 +274,7 @@ enum ConfigSync {
     watchFile()
     debounce?.invalidate()
     debounce = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: false) { [weak self] _ in
-      Task { @MainActor in self?.onChange() }
+      MainActor.assumeIsolated { self?.onChange() }
     }
   }
 }

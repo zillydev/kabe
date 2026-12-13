@@ -3,16 +3,23 @@ import CoreGraphics
 import Foundation
 
 enum MovieFixture {
-  static func write(to url: URL, width: Int = 160, height: Int = 90, frames: Int = 12) async throws
-  {
+  static func write(
+    to url: URL, width: Int = 160, height: Int = 90, frames: Int = 12,
+    allowFrameReordering: Bool = false, transform: CGAffineTransform = .identity
+  ) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+    var compression: [String: Any] = [AVVideoAllowFrameReorderingKey: allowFrameReordering]
+    if allowFrameReordering {
+      compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+    }
     let input = AVAssetWriterInput(
       mediaType: .video,
       outputSettings: [
         AVVideoCodecKey: AVVideoCodecType.h264,
         AVVideoWidthKey: width, AVVideoHeightKey: height,
-        AVVideoCompressionPropertiesKey: [AVVideoAllowFrameReorderingKey: false],
+        AVVideoCompressionPropertiesKey: compression,
       ])
+    if !transform.isIdentity { input.transform = transform }
     let receiver = writer.inputPixelBufferReceiver(for: input, pixelBufferAttributes: nil)
     try writer.start()
     writer.startSession(atSourceTime: .zero)

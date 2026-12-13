@@ -136,6 +136,22 @@ class CheckTests(unittest.TestCase):
             store.write_bytes(plistlib.dumps({"Provider": "com.zillydev.kabe.wallpaper"}))
             self.assertIn("Reloading WallpaperAgent", run_install(archive, expected=0).stdout)
 
+            # HOME paths containing spaces install and reinstall cleanly.
+            spaced_home = home / "User With Spaces"
+            spaced_home.mkdir()
+            result = subprocess.run(
+                ["bash", "scripts/install.sh", archive],
+                check=False,
+                env={**os.environ, "HOME": str(spaced_home), "KABE_INSTALL_SKIP_LAUNCH": "1"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run(
+                ["codesign", "--verify", "--deep", "--strict", spaced_home / "Applications/Kabe.app"],
+                check=True,
+            )
+
     def test_generated_bundle_contract(self):
         app = bundle.OUTPUT / "Kabe.app"
         child = app / "Contents/Extensions/KabeWallpaperExtension.appex"

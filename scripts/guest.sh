@@ -31,7 +31,13 @@ boot=$(sysctl -n kern.bootsessionuuid)
 echo "Guest boot $boot"
 
 companion() {
-    ps -ax -o pid=,comm= | awk -v bin="$binary" '$2 == bin { print $1 }'
+    ps -ax -o pid=,comm= | awk -v bin="$binary" '
+        {
+            pid = $1
+            sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+            if ($0 == bin) print pid
+        }
+    '
 }
 
 write_config() {

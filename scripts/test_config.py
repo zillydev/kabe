@@ -91,6 +91,7 @@ class ConfigSyncCLI(unittest.TestCase):
                 json.dumps({"video": str(fixture), "coverage_threshold": 0}),
                 json.dumps({"video": str(fixture), "coverage_threshold": 101}),
                 json.dumps({"video": str(fixture), "power_policy": "always"}),
+                json.dumps({"video": str(fixture), "powerPolicy": "off"}),
                 json.dumps({"video": str(bad_movie)}),
                 json.dumps({"video": str(Path(temp) / "missing.mov")}),
             ):

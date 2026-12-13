@@ -6,9 +6,8 @@ What changed in each release, written for people using the app. Build-time detai
 
 ## Unreleased
 
-- Install or update Kabe in `~/Applications` with `make install`, which cleanly replaces any existing bundle and enables launch at login automatically.
-- Configure Kabe live through `~/.config/kabe/config.json` (`video`, `coverage_threshold`, and `power_policy`) with no Dock icon, menu bar item, or CLI.
-- Play a local MP4, MOV or M4V as a silent looping desktop and Lock Screen wallpaper with automatic window-coverage, battery/Low Power Mode, and sleep suspension.
+- Install or update Kabe in `~/Applications` with `make install`, which replaces any existing bundle cleanly, enables launch at login automatically, and reloads `WallpaperAgent` when updating an active wallpaper.
+- Configure Kabe live through `~/.config/kabe/config.json` (`video`, `coverage_threshold`, and `power_policy`) with strict key validation and no Dock icon, menu bar item, or CLI.
+- Play a local MP4, MOV or M4V as a silent looping desktop and Lock Screen wallpaper with hardware decoding, track orientation support, pause-time decoder teardown, and automatic window-coverage, battery/Low Power Mode, and sleep suspension.
 - Keep battery and Low Power Mode pauses enforced on the Lock Screen while playing through desktop window coverage.
 - See the selected movie in Wallpaper settings and the current frame when macOS requests a still.
-- Eliminate background `status.json` disk writes during normal playback.

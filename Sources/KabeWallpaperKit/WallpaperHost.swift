@@ -12,7 +12,7 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
   private var renderer: VideoRenderer?
   private var observation: DesktopObservation?
   private var request: WallpaperRequest?
-  private var still: WallpaperSnapshot?
+  private var stills: [String: WallpaperSnapshot] = [:]
   private var surfaces: [String: RemoteSurface] = [:]
 
   static let shared: WallpaperHost = {
@@ -44,22 +44,31 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
   }
 
   func acquire(_ id: NSObject?, request: NSObject?) throws -> NSObject {
+    try acquire(id, destination: Destination(request: request))
+  }
+
+  func acquire(_ id: NSObject?, destination: Destination) throws -> NSObject {
     let key = try key(id)
-    let surface = try RemoteSurface(destination: Destination(request: request))
+    let surface = try RemoteSurface(destination: destination)
     let reply = try surface.reply()
     surfaces[key] = surface
+    stills.removeValue(forKey: key)
     log.info("Acquired context \(surface.id) for \(key, privacy: .public)")
     applyControl()
     return reply
   }
 
   func update(_ id: NSObject?, request: NSObject?) throws {
-    surfaces[try key(id)]?.resize(Destination(request: request))
+    let key = try key(id)
+    surfaces[key]?.resize(Destination(request: request))
+    stills.removeValue(forKey: key)
     applyControl()
   }
 
   func invalidate(_ id: NSObject?) throws {
-    surfaces.removeValue(forKey: try key(id))
+    let key = try key(id)
+    surfaces.removeValue(forKey: key)
+    stills.removeValue(forKey: key)
     applyControl()
   }
 
@@ -90,39 +99,46 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
   private func applyControl() {
     do {
       let next = try selection()
-      if next.video != request?.video || next.color != request?.color || surfaces.isEmpty {
-        still = nil
+      if next.video != request?.video || surfaces.isEmpty {
+        stills.removeAll()
       }
       request = next
     } catch {
       log.error("Wallpaper control: \(error.localizedDescription, privacy: .public)")
     }
     guard let request else { return }
-    observation = request.video == nil ? nil : liveObservation()
-    let url = request.video?.filename.map { directory.appendingPathComponent($0) }
+    observation = liveObservation()
+    let url = request.video.filename.map { directory.appendingPathComponent($0) }
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     defer {
       CATransaction.commit()
       CATransaction.flush()
     }
-    if renderer?.url != url || surfaces.isEmpty {
+    if renderer?.url != url || renderer?.hasFailed == true || surfaces.isEmpty {
       renderer?.stop()
       renderer = nil
       for surface in surfaces.values { surface.clearVideo() }
     }
-    for surface in surfaces.values {
-      surface.layer.backgroundColor = request.color?.cgColor
-    }
     if let url, !surfaces.isEmpty {
       if renderer == nil {
         do {
+          let applyTransform: @MainActor @Sendable (CGAffineTransform) -> Void = {
+            [weak self] transform in
+            guard let self else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for surface in self.surfaces.values { surface.setVideoTransform(transform) }
+            CATransaction.commit()
+          }
           if diagnosticsEnabled {
-            renderer = try VideoRenderer(url: url) { [weak self] in
-              Task { @MainActor in self?.publishStatus() }
-            }
+            renderer = try VideoRenderer(
+              url: url, onTransform: applyTransform,
+              publish: { [weak self] in
+                Task { @MainActor in self?.publishStatus() }
+              })
           } else {
-            renderer = try VideoRenderer(url: url)
+            renderer = try VideoRenderer(url: url, onTransform: applyTransform)
           }
         } catch {
           log.error("Video clock: \(error.localizedDescription, privacy: .public)")
@@ -130,14 +146,15 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
         }
       }
       if let renderer {
-        let layers = surfaces.values.map { $0.displayLayer(clock: renderer.clock) }
+        let transform = renderer.orientationTransform
+        let layers = surfaces.values.map {
+          $0.displayLayer(clock: renderer.clock, transform: transform)
+        }
         renderer.configure(layers, reasons: request.pauseReasons(observation))
       }
     }
     publishStatus()
-    log.info(
-      "Applied \(request.color?.rawValue ?? "video", privacy: .public), contexts=\(self.surfaces.count)"
-    )
+    log.info("Applied video, contexts=\(self.surfaces.count)")
   }
 
   private func publishStatus() {
@@ -154,7 +171,8 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
   }
 
   func snapshot(_ id: NSObject?) throws -> NSObject {
-    guard let target = surfaces[try key(id)], let request else {
+    let key = try key(id)
+    guard let target = surfaces[key], let request else {
       throw CocoaError(.coderValueNotFound)
     }
     let bounds = target.layer.bounds
@@ -162,24 +180,28 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
     let size = CGSize(
       width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
     let frame = renderer?.snapshotFrame
-    if let still, still.size == size, still.time == frame?.time {
-      return try SnapshotWire.reply(still.surface)
+    if let cached = stills[key], cached.size == size, cached.time == frame?.time {
+      return try SnapshotWire.reply(cached.surface)
     }
     var image = try frame?.image()
-    if image == nil, let name = request.video?.posterFilename,
+    var transform = frame?.transform ?? .identity
+    if image == nil, let name = request.video.posterFilename,
       let source = CGImageSourceCreateWithURL(directory.appendingPathComponent(name) as CFURL, nil)
     {
       image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+      // Staged posters already have preferredTrackTransform applied.
+      transform = .identity
     }
+    guard let image else { throw CocoaError(.fileReadUnknown) }
     let result = try WallpaperSnapshot(
-      size: size, time: frame?.time, image: image, color: request.color?.cgColor)
-    still = result
-    log.info("Prepared \(request.color?.rawValue ?? "movie", privacy: .public) snapshot")
+      size: size, time: frame?.time, image: image, transform: transform)
+    stills[key] = result
+    log.info("Prepared movie snapshot")
     return try SnapshotWire.reply(result.surface)
   }
 
   func picker() throws -> NSObject {
-    if let filename = (try? selection())?.video?.posterFilename {
+    if let filename = (try? selection())?.video.posterFilename {
       let url = directory.appendingPathComponent(filename)
       if FileManager.default.isReadableFile(atPath: url.path) {
         log.info("Providing movie thumbnail")
@@ -187,21 +209,31 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
       }
     }
     let preview = directory.appendingPathComponent("preview.png")
+    if !FileManager.default.isReadableFile(atPath: preview.path) {
+      try writePlaceholderPreview(to: preview)
+    }
+    log.info("Providing Kabe settings")
+    return try WallpaperFramework.settings(thumbnail: preview)
+  }
+
+  private func writePlaceholderPreview(to url: URL) throws {
     guard let space = CGColorSpace(name: CGColorSpace.sRGB),
       let bitmap = CGContext(
         data: nil, width: 320, height: 180, bitsPerComponent: 8,
         bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
-      let destination = CGImageDestinationCreateWithURL(
-        preview as CFURL, "public.png" as CFString, 1, nil)
+      let gradient = CGGradient(
+        colorSpace: space,
+        colorComponents: [0.11, 0.14, 0.20, 1, 0.19, 0.24, 0.34, 1],
+        locations: [0, 1], count: 2)
     else { throw CocoaError(.fileWriteUnknown) }
-    bitmap.setFillColor(ProbeColor.coral.cgColor)
-    bitmap.fill(CGRect(x: 0, y: 0, width: 160, height: 180))
-    bitmap.setFillColor(ProbeColor.indigo.cgColor)
-    bitmap.fill(CGRect(x: 160, y: 0, width: 160, height: 180))
-    guard let image = bitmap.makeImage() else { throw CocoaError(.fileWriteUnknown) }
+    bitmap.drawLinearGradient(
+      gradient, start: CGPoint(x: 0, y: 180), end: CGPoint(x: 320, y: 0), options: [])
+    let data = NSMutableData()
+    guard let image = bitmap.makeImage(),
+      let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil)
+    else { throw CocoaError(.fileWriteUnknown) }
     CGImageDestinationAddImage(destination, image, nil)
     guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
-    log.info("Providing Kabe settings")
-    return try WallpaperFramework.settings(thumbnail: preview)
+    try (data as Data).write(to: url, options: .atomic)
   }
 }

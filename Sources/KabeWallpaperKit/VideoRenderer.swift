@@ -47,12 +47,36 @@ struct FrameReorderQueue {
   }
 
   private var pending: [Entry] = []
+  private var maxInputPTS: CMTime?
+  private var lastDTS: CMTime?
   private(set) var maxDepth = 0
 
-  mutating func observeInput(pts: CMTime, dts: CMTime) {
-    if dts.isValid && pts.isNumeric && dts.isNumeric && pts > dts {
-      maxDepth = max(maxDepth, 4)
+  mutating func observeInput(pts: CMTime, dts: CMTime, duration: CMTime = .invalid) {
+    let step: CMTime?
+    if duration.isNumeric && duration > .zero {
+      step = duration
+    } else if let lastDTS, dts.isNumeric, dts > lastDTS {
+      step = dts - lastDTS
+    } else {
+      step = nil
     }
+    if dts.isNumeric { lastDTS = dts }
+    guard pts.isNumeric else { return }
+
+    var gap: CMTime?
+    if dts.isValid && dts.isNumeric && pts > dts {
+      gap = pts - dts
+    }
+    if let maxPTS = maxInputPTS, pts < maxPTS {
+      let back = maxPTS - pts
+      gap = gap.map { max($0, back) } ?? back
+    }
+    if let gap {
+      let estimated = step.map { Int(ceil(gap.seconds / $0.seconds)) } ?? 4
+      // Cap at the H.264/HEVC DPB maximum of 16 frames.
+      maxDepth = max(maxDepth, min(16, max(4, estimated + 1)))
+    }
+    maxInputPTS = maxInputPTS.map { max($0, pts) } ?? pts
   }
 
   mutating func push(_ entry: Entry) {
@@ -76,11 +100,14 @@ struct FrameReorderQueue {
 
 private final class HardwareDecoder: @unchecked Sendable {
   private let lock = NSLock()
+  private var generation: UInt64 = 0
   private var session: VTDecompressionSession?
   private var inputFormat: CMFormatDescription?
   private var outputFormat: CMVideoFormatDescription?
   private var queue = FrameReorderQueue()
   private var decodeError: OSStatus = noErr
+
+  var isActive: Bool { lock.withLock { session != nil } }
 
   deinit {
     invalidate()
@@ -88,24 +115,29 @@ private final class HardwareDecoder: @unchecked Sendable {
 
   func invalidate() {
     let current = lock.withLock { () -> VTDecompressionSession? in
-      let s = session
+      generation &+= 1
+      let active = session
       session = nil
       inputFormat = nil
       outputFormat = nil
-      _ = queue.popReady(flushAll: true)
-      return s
+      decodeError = noErr
+      queue = FrameReorderQueue()
+      return active
     }
     if let current {
       VTDecompressionSessionInvalidate(current)
     }
   }
 
-  private func ensureSession(for format: CMFormatDescription) throws -> VTDecompressionSession {
-    if let existing = lock.withLock({ () -> VTDecompressionSession? in
+  private func ensureSession(for format: CMFormatDescription) throws -> (
+    session: VTDecompressionSession, generation: UInt64
+  ) {
+    if let existing = lock.withLock({ () -> (VTDecompressionSession, UInt64)? in
       guard let current = inputFormat,
-        CMFormatDescriptionEqual(current, otherFormatDescription: format)
+        CMFormatDescriptionEqual(current, otherFormatDescription: format),
+        let active = session
       else { return nil }
-      return session
+      return (active, generation)
     }) {
       return existing
     }
@@ -115,9 +147,9 @@ private final class HardwareDecoder: @unchecked Sendable {
     let spec: [String: Any] = [
       kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: true
     ]
+    // Let VideoToolbox select the native IOSurface format (8-bit NV12 or 10-bit P010 for HDR).
     let attrs: [String: Any] = [
-      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-      kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
     ]
     let status = VTDecompressionSessionCreate(
       allocator: kCFAllocatorDefault,
@@ -130,12 +162,13 @@ private final class HardwareDecoder: @unchecked Sendable {
       throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
     }
     VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-    lock.withLock {
+    let sessionGeneration = lock.withLock { () -> UInt64 in
       session = created
       inputFormat = format
       outputFormat = nil
+      return generation
     }
-    return created
+    return (created, sessionGeneration)
   }
 
   func decode(_ sample: CMSampleBuffer, skipOutput: Bool, synchronous: Bool = false) throws
@@ -167,11 +200,11 @@ private final class HardwareDecoder: @unchecked Sendable {
     guard let format = CMSampleBufferGetFormatDescription(sample) else {
       throw CocoaError(.fileReadCorruptFile)
     }
-    let active = try ensureSession(for: format)
+    let (active, sessionGeneration) = try ensureSession(for: format)
     let pts = CMSampleBufferGetPresentationTimeStamp(sample)
     let dts = CMSampleBufferGetDecodeTimeStamp(sample)
     let duration = CMSampleBufferGetDuration(sample)
-    lock.withLock { queue.observeInput(pts: pts, dts: dts) }
+    lock.withLock { queue.observeInput(pts: pts, dts: dts, duration: duration) }
 
     var flags: VTDecodeFrameFlags =
       synchronous ? [] : [._EnableAsynchronousDecompression, ._EnableTemporalProcessing]
@@ -182,13 +215,16 @@ private final class HardwareDecoder: @unchecked Sendable {
     ) { [weak self] err, _, imageBuffer, outPTS, outDuration in
       guard let self else { return }
       if err != noErr {
-        self.lock.withLock { self.decodeError = err }
+        self.lock.withLock {
+          if self.generation == sessionGeneration { self.decodeError = err }
+        }
         return
       }
       guard !skipOutput, let pixelBuffer = imageBuffer else { return }
       let framePTS = outPTS.isNumeric ? outPTS : pts
       let frameDuration = outDuration.isNumeric && outDuration > .zero ? outDuration : duration
       self.lock.withLock {
+        guard self.generation == sessionGeneration else { return }
         self.queue.push(
           FrameReorderQueue.Entry(pts: framePTS, duration: frameDuration, buffer: pixelBuffer))
       }
@@ -224,10 +260,19 @@ private final class HardwareDecoder: @unchecked Sendable {
   }
 }
 
+// Convert AVFoundation top-left track orientation to macOS bottom-left CoreAnimation/CG orientation.
+func videoOrientationTransform(from preferredTransform: CGAffineTransform) -> CGAffineTransform {
+  let linear = CGAffineTransform(
+    a: preferredTransform.a, b: -preferredTransform.b,
+    c: -preferredTransform.c, d: preferredTransform.d, tx: 0, ty: 0)
+  return linear.isIdentity ? .identity : linear
+}
+
 // One producer owns the reader and hardware decoder. The lock serializes clock changes and delivery.
 final class VideoRenderer: @unchecked Sendable {
   let url: URL
   let clock: CMTimebase
+  private let teardownDelay: Duration
   private let lock = NSLock()
   private var targets: [AVSampleBufferVideoRenderer] = []
   private var task: Task<Void, Never>?
@@ -242,10 +287,22 @@ final class VideoRenderer: @unchecked Sendable {
   private var length = 0.0
   private var minimumLoopLead: Double?
   private var failure: String?
+  private var orientation = CGAffineTransform.identity
+  private var decoderActive = false
+  private var decoderReleases = 0
+  private var lastSeekResume: Double?
   private let publish: (@Sendable () -> Void)?
+  private let onTransform: (@MainActor @Sendable (CGAffineTransform) -> Void)?
 
-  init(url: URL, publish: (@Sendable () -> Void)? = nil) throws {
+  init(
+    url: URL,
+    teardownDelay: Duration = .milliseconds(800),
+    onTransform: (@MainActor @Sendable (CGAffineTransform) -> Void)? = nil,
+    publish: (@Sendable () -> Void)? = nil
+  ) throws {
     self.url = url
+    self.teardownDelay = teardownDelay
+    self.onTransform = onTransform
     self.publish = publish
     var value: CMTimebase?
     guard
@@ -255,6 +312,12 @@ final class VideoRenderer: @unchecked Sendable {
     else { throw CocoaError(.featureUnsupported) }
     clock = value
   }
+
+  var hasFailed: Bool { lock.withLock { failure != nil } }
+  var isDecoderActive: Bool { lock.withLock { decoderActive } }
+  var decoderReleaseCount: Int { lock.withLock { decoderReleases } }
+  var lastResumeTimeSeconds: Double? { lock.withLock { lastSeekResume } }
+  var orientationTransform: CGAffineTransform { lock.withLock { orientation } }
 
   // The producer queues future frames. Snapshot the last one due on the shared clock.
   var snapshotFrame: SnapshotFrame? {
@@ -307,14 +370,16 @@ final class VideoRenderer: @unchecked Sendable {
       waiter = nil
       targets.removeAll()
       pictures.removeAll()
+      decoderActive = false
       updateRate()
     }
   }
 
   private func scheduleTeardown() {
     teardownTask?.cancel()
+    let delay = teardownDelay
     teardownTask = Task.detached(priority: .utility) { [weak self] in
-      try? await Task.sleep(for: .milliseconds(800))
+      try? await Task.sleep(for: delay)
       guard !Task.isCancelled, let self else { return }
       self.lock.withLock {
         guard self.paused, !self.stopped else { return }
@@ -332,6 +397,8 @@ final class VideoRenderer: @unchecked Sendable {
 
   private func releaseQueuedForPause() {
     lock.withLock {
+      decoderActive = false
+      decoderReleases += 1
       let now = CMTimebaseGetTime(clock)
       if let current = pictures.last(where: { $0.time <= now }) {
         pictures = [current]
@@ -368,10 +435,15 @@ final class VideoRenderer: @unchecked Sendable {
         continue
       }
       let canEnqueue = try lock.withLock {
-        for target in targets where target.status == .failed {
-          throw target.error ?? CocoaError(.fileReadCorruptFile)
+        for target in targets {
+          if target.requiresFlushToResumeDecoding {
+            target.flush()
+          }
+          if target.status == .failed {
+            throw target.error ?? CocoaError(.fileReadCorruptFile)
+          }
         }
-        return targets.contains(where: \.isReadyForMoreMediaData)
+        return !targets.isEmpty && targets.allSatisfy(\.isReadyForMoreMediaData)
       }
       if canEnqueue { return .proceed }
       try await Task.sleep(for: .milliseconds(8))
@@ -380,15 +452,26 @@ final class VideoRenderer: @unchecked Sendable {
 
   private func run() async {
     let decoder = HardwareDecoder()
-    defer { decoder.invalidate() }
+    defer {
+      decoder.invalidate()
+      lock.withLock { decoderActive = false }
+    }
     do {
       let asset = AVURLAsset(url: url)
       guard let track = try await asset.loadTracks(withMediaType: .video).first else {
         throw CocoaError(.fileReadCorruptFile)
       }
       let assetDuration = try await asset.load(.duration)
-      if assetDuration.isNumeric && assetDuration.seconds > 0 {
-        lock.withLock { length = assetDuration.seconds }
+      let trackTransform = videoOrientationTransform(
+        from: try await track.load(.preferredTransform))
+      lock.withLock {
+        if assetDuration.isNumeric && assetDuration.seconds > 0 {
+          length = assetDuration.seconds
+        }
+        orientation = trackTransform
+      }
+      if !trackTransform.isIdentity, let onTransform {
+        await onTransform(trackTransform)
       }
       var timeline = LoopTimeline()
       var nextReport = 0.0
@@ -401,6 +484,7 @@ final class VideoRenderer: @unchecked Sendable {
         let isPartialPass = resumeTime != nil
         if let seekTo = resumeTime {
           reader.timeRange = CMTimeRange(start: seekTo, duration: .positiveInfinity)
+          lock.withLock { lastSeekResume = seekTo.seconds }
         }
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
         output.alwaysCopiesSampleData = false
@@ -417,7 +501,8 @@ final class VideoRenderer: @unchecked Sendable {
 
         func deliver(_ entry: FrameReorderQueue.Entry) async throws -> Bool {
           if let seekTarget, entry.pts < seekTarget { return false }
-          let pts = try timeline.append(entry.pts, duration: entry.duration)
+          var nextTimeline = timeline
+          let pts = try nextTimeline.append(entry.pts, duration: entry.duration)
           let desc = try decoder.formatDescription(for: entry.buffer)
           while true {
             if case .releaseDecoder = try await ready(hasActiveDecoder: true) {
@@ -429,9 +514,12 @@ final class VideoRenderer: @unchecked Sendable {
               continue
             }
             let accepted = try enqueue(
-              entry.buffer, format: desc, duration: entry.duration, at: pts, firstFrame: firstFrame)
+              entry.buffer, format: desc, duration: entry.duration, at: pts, firstFrame: firstFrame,
+              transform: trackTransform)
             if accepted { break }
           }
+          // Commit timeline progression only after the frame is enqueued on all active surfaces.
+          timeline = nextTimeline
           firstFrame = false
           deliveredInPass = true
           lastAssetEnd = entry.pts + entry.duration
@@ -452,6 +540,7 @@ final class VideoRenderer: @unchecked Sendable {
           let decoded = try sample.withUnsafeSampleBuffer { buffer in
             try decoder.decode(buffer, skipOutput: skip, synchronous: needFirst)
           }
+          lock.withLock { decoderActive = decoder.isActive }
           for entry in decoded {
             if try await deliver(entry) {
               releasedForPause = true
@@ -507,10 +596,12 @@ final class VideoRenderer: @unchecked Sendable {
 
   private func enqueue(
     _ pixelBuffer: CVPixelBuffer, format: CMVideoFormatDescription, duration: CMTime,
-    at time: CMTime, firstFrame: Bool
+    at time: CMTime, firstFrame: Bool, transform: CGAffineTransform
   ) throws -> Bool {
     try lock.withLock {
-      guard !stopped, !paused || frames == 0 else { return false }
+      guard !stopped, !paused || frames == 0,
+        !targets.isEmpty, targets.allSatisfy(\.isReadyForMoreMediaData)
+      else { return false }
       var timing = CMSampleTimingInfo(
         duration: duration, presentationTimeStamp: time, decodeTimeStamp: .invalid)
       var result: CMSampleBuffer?
@@ -520,28 +611,24 @@ final class VideoRenderer: @unchecked Sendable {
           makeDataReadyCallback: nil, refcon: nil, formatDescription: format,
           sampleTiming: &timing, sampleBufferOut: &result) == noErr, let result
       else { throw CocoaError(.fileReadCorruptFile) }
-      var sent = false
-      for target in targets where target.isReadyForMoreMediaData {
+      for target in targets {
         target.enqueue(result)
-        sent = true
       }
-      if sent {
-        if firstFrame && frames > 0 {
-          let lead = time.seconds - CMTimebaseGetTime(clock).seconds
-          minimumLoopLead = min(minimumLoopLead ?? lead, lead)
-        }
-        let now = CMTimebaseGetTime(clock)
-        pictures.append(SnapshotFrame(time: time, buffer: pixelBuffer))
-        if let index = pictures.lastIndex(where: { $0.time <= now }), index > 0 {
-          pictures.removeFirst(index)
-        }
-        frames += 1
-        if frames == 1 {
-          updateRate()
-          if paused { scheduleTeardown() }
-        }
+      if firstFrame && frames > 0 {
+        let lead = time.seconds - CMTimebaseGetTime(clock).seconds
+        minimumLoopLead = min(minimumLoopLead ?? lead, lead)
       }
-      return sent
+      let now = CMTimebaseGetTime(clock)
+      pictures.append(SnapshotFrame(time: time, buffer: pixelBuffer, transform: transform))
+      if let index = pictures.lastIndex(where: { $0.time <= now }), index > 0 {
+        pictures.removeFirst(index)
+      }
+      frames += 1
+      if frames == 1 {
+        updateRate()
+        if paused { scheduleTeardown() }
+      }
+      return true
     }
   }
 }

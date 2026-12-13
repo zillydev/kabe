@@ -238,12 +238,17 @@ def check_movie(client, share, output):
         return pixels
 
     samples = []
-    for i in range(32):
+    for i in range(48):
         samples.append(frame(f"movie-{i:02d}"))
         state = read_json(share / "status.json")["playback"]
-        # Sample through the second daylight peak before testing suspension.
-        if state["loops"] >= 1 and state["seconds"] >= 4.5:
-            break
+        # Playback starts during poster selection, so sample until a loop wrap
+        # and a full day -> night -> day cycle are observed regardless of phase.
+        if state["loops"] >= 1 and state["frames"] > 72:
+            try:
+                check_motion(samples)
+                break
+            except ValueError:
+                pass
         time.sleep(0.12)
     if state["loops"] < 1 or state["frames"] <= 72:
         raise ValueError("Expected a second pass through the 72-frame movie")

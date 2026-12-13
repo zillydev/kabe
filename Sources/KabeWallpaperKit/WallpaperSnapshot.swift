@@ -57,6 +57,13 @@ enum SnapshotWire {
 struct SnapshotFrame {
   let time: CMTime
   let buffer: CVPixelBuffer
+  let transform: CGAffineTransform
+
+  init(time: CMTime, buffer: CVPixelBuffer, transform: CGAffineTransform = .identity) {
+    self.time = time
+    self.buffer = buffer
+    self.transform = transform
+  }
 
   func image() throws -> CGImage {
     var result: CGImage?
@@ -72,7 +79,10 @@ struct WallpaperSnapshot {
   let time: CMTime?
   let surface: IOSurface
 
-  init(size: CGSize, time: CMTime? = nil, image: CGImage? = nil, color: CGColor? = nil) throws {
+  init(
+    size: CGSize, time: CMTime? = nil, image: CGImage,
+    transform: CGAffineTransform = .identity
+  ) throws {
     guard (1...8192).contains(size.width), (1...8192).contains(size.height),
       let space = CGColorSpace(name: CGColorSpace.sRGB),
       let surface = IOSurface(properties: [
@@ -88,18 +98,15 @@ struct WallpaperSnapshot {
         bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue
           | CGImageAlphaInfo.premultipliedFirst.rawValue)
     else { throw CocoaError(.coderInvalidValue) }
-    if let image {
-      let scale = max(size.width / CGFloat(image.width), size.height / CGFloat(image.height))
-      let w = CGFloat(image.width) * scale
-      let h = CGFloat(image.height) * scale
-      canvas.draw(
-        image, in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
-    } else if let color {
-      canvas.setFillColor(color)
-      canvas.fill(CGRect(origin: .zero, size: size))
-    } else {
-      throw CocoaError(.fileReadUnknown)
-    }
+    let swapped = abs(transform.b) > abs(transform.a)
+    let displayWidth = CGFloat(swapped ? image.height : image.width)
+    let displayHeight = CGFloat(swapped ? image.width : image.height)
+    let scale = max(size.width / displayWidth, size.height / displayHeight)
+    let w = CGFloat(image.width) * scale
+    let h = CGFloat(image.height) * scale
+    canvas.translateBy(x: size.width / 2, y: size.height / 2)
+    if !transform.isIdentity { canvas.concatenate(transform) }
+    canvas.draw(image, in: CGRect(x: -w / 2, y: -h / 2, width: w, height: h))
     self.size = size
     self.time = time
     self.surface = surface

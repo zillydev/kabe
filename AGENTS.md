@@ -1,18 +1,17 @@
 # Kabe
 
-Native local video wallpaper for arm64 macOS 26+. Swift 6, SwiftPM, Apple Command Line Tools and Python 3. The silent companion watches `~/.config/kabe/config.json` and drives a sandboxed wallpaper extension playing [one shared local video](docs/specs/2026-12-12-video-loop.md) with [config-driven UX and automatic suspension](docs/specs/2026-12-13-config-driven-ux.md).
+Native local video wallpaper for arm64 macOS 26+. Swift 6, SwiftPM, Apple Command Line Tools and Python 3. The silent companion watches `~/.config/kabe/config.json` and drives a sandboxed wallpaper extension playing one shared local video with automatic suspension.
 
 ## Map
 
-- [Config-driven UX spec](docs/specs/2026-12-13-config-driven-ux.md) and [product spec](docs/specs/2026-12-12-kabe.md) cover the config file, pause policy, process boundary and acceptance criteria. For the private API probes see `~/my/Dev/Personal/kb/macos/wallpaper-extensionkit-macos27.md`.
-- `KabeCore` owns pure playback decisions, config decoding, power rules and coverage geometry with zero framework imports. Both the companion (`KabeApp`) and rendering library (`KabeWallpaperKit`) depend on it. `KabeWallpaperExtension` is the thin ExtensionFoundation entry point over the rendering library.
-- Tests exercise the installed framework headlessly. The picker model, snapshot and remote context in `KabeWallpaperKit` use the Aerial wire format. [MIT notice](Aerial-LICENSE.txt).
-- The [power policy](docs/specs/2026-12-12-power-policy.md) combines the configured rule with the current supply, charge and Low Power Mode. `SystemPower` reads IOKit in the companion. Keep the window sampling timer independent of power reads.
-- Installation uses a signed local archive (`scripts/install.sh`) that cleanly replaces `~/Applications/Kabe.app`, enables `SMAppService.mainApp` via the installed bundle's internal `--enable-login` flag, and opens the companion in the background. The guest runs the same installer as `make install`.
-- The companion watches `~/.config/kabe/config.json`, stages media and publishes `control.json` and `desktop.json` under `/Users/Shared/Kabe/` while holding the directory lock. The extension combines reasons in `KabeCore` and keeps system and display sleep independent. During normal playback the extension writes no `status.json`; diagnostics activate only in tests or when `/Users/Shared/Kabe/diagnostics` exists.
-- [Wallpaper snapshots and Lock Screen playback](docs/specs/2026-12-12-wallpaper-snapshots.md) use the current renderer. The companion stages a poster for the picker. Keep the snapshot wire layout checks next to the private encoder.
-- The extension keeps one `WallpaperHost` on the main actor across XPC connections. A `VideoRenderer` owns a reader task and shared timebase per selected video. Keep decoded frames out of status files and UI callbacks.
-- `Tests/KabeWallpaperKitTests/MovieFixture.swift` generates the test movie for both the headless tests and the VM. Config-sync tests use private `KABE_DIRECTORY` and `KABE_CONFIG` overrides and skip Darwin notifications.
+- [Architecture & rendering spec](docs/specs/2026-12-12-kabe.md) and [config-driven UX spec](docs/specs/2026-12-13-config-driven-ux.md) cover the video pipeline, config file, pause policy, process boundary and acceptance criteria. For the private API probes see `~/my/Dev/Personal/kb/macos/wallpaper-extensionkit-macos27.md`.
+- `KabeCore` owns pure playback decisions, strict config decoding, power rules and coverage geometry with zero framework imports. Both the companion (`KabeApp`) and rendering library (`KabeWallpaperKit`) depend on it. `KabeWallpaperExtension` is the thin ExtensionFoundation entry point over the rendering library.
+- `WallpaperConnection` dispatches XPC handlers FIFO on `DispatchQueue.main`. The picker model, snapshot and remote context in `KabeWallpaperKit` use the Aerial wire format ([MIT notice](Aerial-LICENSE.txt)); keep snapshot wire layout checks next to the private encoder.
+- `SystemPower` reads IOKit in the companion independently of the window sampling timer. `DesktopMonitor` accepts an injectable `Environment` for unit tests and holds the exclusive directory lock on `/Users/Shared/Kabe/` while publishing `desktop.json`.
+- `ConfigSync` serializes staging under `/Users/Shared/Kabe/.sync.lock`, copies media off the cooperative thread pool, extracts a 640 px midpoint poster with track orientation applied, and atomically publishes `control.json`.
+- `WallpaperHost` owns one `VideoRenderer` on the main actor across XPC connections and caches BGRA `IOSurface` snapshots per surface key. `VideoRenderer` demuxes compressed samples through a single generation-guarded real-time `VTDecompressionSession`, reorders B-frames dynamically up to 16 frames, applies track `preferredTransform`, tears down the decoder after 800 ms paused, and seek-resumes cleanly. Diagnostics write `status.json` only in tests or when `/Users/Shared/Kabe/diagnostics` exists.
+- Installation uses `scripts/install.sh` on `build/Kabe.zip` to verify signatures, stop the running companion, replace `~/Applications/Kabe.app` (with rollback on `--enable-login` failure), open the companion in the background, and reload `WallpaperAgent` when replacing an active Kabe bundle.
+- `Tests/KabeWallpaperKitTests/MovieFixture.swift` generates the test movie for both headless tests and the VM. Config-sync tests use private `KABE_DIRECTORY` and `KABE_CONFIG` overrides and skip Darwin notifications.
 
 ## Commands
 

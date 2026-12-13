@@ -38,12 +38,104 @@ import Testing
   for (pts, dts) in [
     (100, 100), (160, 120), (120, 140), (140, 160), (220, 180), (180, 200), (200, 220),
   ] {
-    queue.observeInput(pts: t(Int64(pts)), dts: t(Int64(dts)))
+    queue.observeInput(pts: t(Int64(pts)), dts: t(Int64(dts)), duration: t(20))
     queue.push(.init(pts: t(Int64(pts)), duration: t(20), buffer: pixel))
     emitted.append(contentsOf: queue.popReady().map(\.pts))
   }
   emitted.append(contentsOf: queue.popReady(flushAll: true).map(\.pts))
   #expect(emitted == [100, 120, 140, 160, 180, 200, 220].map { t(Int64($0)) })
+
+  // Deep 6-frame B-pyramid (depth > 4) scales maxDepth dynamically and maintains monotonic PTS.
+  var deep = FrameReorderQueue()
+  let deepStream: [(Int64, Int64)] = [
+    (0, 0), (140, 20), (80, 40), (40, 60), (20, 80), (60, 100), (120, 120), (100, 140),
+    (280, 160), (220, 180), (180, 200), (160, 220), (200, 240), (260, 260), (240, 280),
+  ]
+  var deepEmitted: [CMTime] = []
+  for (pts, dts) in deepStream {
+    deep.observeInput(pts: t(pts), dts: t(dts), duration: t(20))
+    deep.push(.init(pts: t(pts), duration: t(20), buffer: pixel))
+    deepEmitted.append(contentsOf: deep.popReady().map(\.pts))
+  }
+  deepEmitted.append(contentsOf: deep.popReady(flushAll: true).map(\.pts))
+  #expect(deep.maxDepth >= 7)
+  #expect(deepEmitted == (0..<15).map { t(Int64($0 * 20)) })
+}
+
+@Test @MainActor func bFrameMovieLoopsCleanly() async throws {
+  try #require(WallpaperFramework.loadError == nil)
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    UUID().uuidString + ".mp4")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try await MovieFixture.write(
+    to: url, width: 320, height: 180, frames: 36, allowFrameReordering: true)
+  let renderer = try VideoRenderer(url: url)
+  defer { renderer.stop() }
+  let surface = try RemoteSurface(destination: Destination(request: nil))
+  let layer = surface.displayLayer(clock: renderer.clock)
+  CATransaction.flush()
+  renderer.configure([layer], reasons: [])
+  try await waitFor {
+    renderer.status.loops >= 1 && renderer.status.frames >= 48 || renderer.status.error != nil
+  }
+  try #require(renderer.status.error == nil)
+  #expect(renderer.status.rate == 1)
+  #expect(renderer.status.loops >= 1)
+}
+
+@Test @MainActor func pauseTeardownReleasesDecoderAndSeekResumes() async throws {
+  try #require(WallpaperFramework.loadError == nil)
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    UUID().uuidString + ".mp4")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try await MovieFixture.write(to: url, width: 160, height: 90, frames: 48)
+  let renderer = try VideoRenderer(url: url, teardownDelay: .milliseconds(150))
+  defer { renderer.stop() }
+  let surface = try RemoteSurface(destination: Destination(request: nil))
+  let layer = surface.displayLayer(clock: renderer.clock)
+  CATransaction.flush()
+  renderer.configure([layer], reasons: [])
+  try await waitFor { renderer.status.frames >= 10 && renderer.isDecoderActive }
+  #expect(renderer.decoderReleaseCount == 0)
+
+  renderer.configure([layer], reasons: [.coverage])
+  let frozen = renderer.status
+  try await waitFor { renderer.decoderReleaseCount >= 1 && !renderer.isDecoderActive }
+  #expect(renderer.status.frames == frozen.frames)
+  #expect(renderer.status.seconds == frozen.seconds)
+  #expect(renderer.snapshotFrame != nil)
+
+  renderer.configure([layer], reasons: [])
+  try await waitFor { renderer.status.frames > frozen.frames + 10 && renderer.isDecoderActive }
+  let resumedAt = try #require(renderer.lastResumeTimeSeconds)
+  #expect(resumedAt > 0)
+  #expect(renderer.status.error == nil)
+}
+
+@Test @MainActor func multiDisplayPlaybackStaysInSync() async throws {
+  try #require(WallpaperFramework.loadError == nil)
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    UUID().uuidString + ".mp4")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try await MovieFixture.write(to: url)
+  let renderer = try VideoRenderer(url: url)
+  defer { renderer.stop() }
+  let primary = try RemoteSurface(
+    destination: Destination(size: CGSize(width: 320, height: 180), scale: 1))
+  let secondary = try RemoteSurface(
+    destination: Destination(size: CGSize(width: 240, height: 135), scale: 2))
+  let layers = [
+    primary.displayLayer(clock: renderer.clock),
+    secondary.displayLayer(clock: renderer.clock),
+  ]
+  CATransaction.flush()
+  renderer.configure(layers, reasons: [])
+  try await waitFor { renderer.status.loops >= 1 || renderer.status.error != nil }
+  try #require(renderer.status.error == nil)
+  #expect(layers[0].isReadyForDisplay)
+  #expect(layers[1].isReadyForDisplay)
+  #expect(layers[0].sampleBufferRenderer.status == .rendering)
+  #expect(layers[1].sampleBufferRenderer.status == .rendering)
 }
 
 @MainActor private func waitFor(_ condition: () throws -> Bool) async throws {
@@ -221,9 +313,9 @@ import Testing
   try host.invalidate("desktop" as NSString)
   #expect(try read()["playback"] == nil)
   _ = try host.acquire("desktop" as NSString, request: nil)
-  try Data(#"{"id":"probe","color":"coral"}"#.utf8).write(to: control, options: .atomic)
+  try Data("not-valid-json".utf8).write(to: control, options: .atomic)
   host.refresh()
-  try await Task.sleep(for: .milliseconds(100))
-  #expect(try read()["playback"] == nil)
   #expect(try read()["contexts"] as? Int == 1)
+  try host.invalidate("desktop" as NSString)
+  #expect(try read()["playback"] == nil)
 }

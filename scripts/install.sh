@@ -27,6 +27,17 @@ wallpaper_store="$HOME/Library/Application Support/com.apple.wallpaper/Store/Ind
 reinstall=0
 reload_wallpaper=0
 
+matching_pids() {
+    local target=$1
+    ps -ax -o pid=,comm= | awk -v bin="$target" '
+        {
+            pid = $1
+            sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "")
+            if ($0 == bin) print pid
+        }
+    '
+}
+
 if [[ -d "$destination" ]]; then
     reinstall=1
     if [[ "${KABE_INSTALL_SKIP_LAUNCH:-}" != "1" ]] && ps -ax -o comm= | grep -Fqx "$extension_bin"; then
@@ -37,31 +48,52 @@ if [[ -d "$destination" ]]; then
 fi
 
 if [[ "$reinstall" == "1" && "${KABE_INSTALL_SKIP_LAUNCH:-}" != "1" ]]; then
-    pids=$(ps -ax -o pid=,comm= | awk -v bin="$binary" '$2 == bin { print $1 }')
+    pids=$(matching_pids "$binary")
     if [[ -n "$pids" ]]; then
-        kill $pids 2>/dev/null || true
+        while IFS= read -r pid; do
+            [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+        done <<< "$pids"
         for ((i=0; i<50; i++)); do
-            alive=$(ps -ax -o pid=,comm= | awk -v bin="$binary" '$2 == bin { print $1 }')
-            [[ -z "$alive" ]] && break
+            [[ -z "$(matching_pids "$binary")" ]] && break
             sleep 0.1
         done
+        remaining=$(matching_pids "$binary")
+        if [[ -n "$remaining" ]]; then
+            while IFS= read -r pid; do
+                [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null || true
+            done <<< "$remaining"
+            sleep 0.2
+            if [[ -n "$(matching_pids "$binary")" ]]; then
+                echo "Failed to stop running Kabe companion before replacing $destination." >&2
+                exit 1
+            fi
+        fi
     fi
 fi
 
 previous="$stage/previous.app"
+rollback() {
+    rm -rf "$destination"
+    if [[ -d "$previous" ]]; then
+        mv "$previous" "$destination"
+    fi
+}
+
 if [[ "$reinstall" == "1" ]]; then
     mv "$destination" "$previous"
 fi
 if ! mv "$app" "$destination"; then
-    if [[ -d "$previous" ]]; then
-        mv "$previous" "$destination"
-    fi
+    rollback
     echo "Failed to install $destination." >&2
     exit 1
 fi
 
 if [[ "${KABE_INSTALL_SKIP_LAUNCH:-}" != "1" ]]; then
-    "$binary" --enable-login
+    if ! "$binary" --enable-login; then
+        rollback
+        echo "Failed to enable launch at login; restored previous bundle." >&2
+        exit 1
+    fi
     open -g "$destination"
 fi
 

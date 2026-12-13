@@ -55,7 +55,7 @@ private let hardwareReport = ProcessInfo.processInfo.environment["KABE_HARDWARE_
     UUID().uuidString + ".mp4")
   defer { try? FileManager.default.removeItem(at: url) }
   try await MovieFixture.write(to: url, width: 1920, height: 1080, frames: 72)
-  let renderer = try VideoRenderer(url: url) {}
+  let renderer = try VideoRenderer(url: url)
   defer { renderer.stop() }
   let surface = try RemoteSurface(destination: Destination(request: nil))
   let layer = surface.displayLayer(clock: renderer.clock)
