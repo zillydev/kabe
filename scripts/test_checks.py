@@ -107,27 +107,34 @@ class CheckTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                 else:
                     self.assertNotEqual(result.returncode, 0)
-                return result.stderr
+                return result
 
             target.write_text("not-a-bundle")
-            self.assertIn("non-bundle", run_install(invalid, expected=1))
+            self.assertIn("non-bundle", run_install(invalid, expected=1).stderr)
             self.assertEqual(target.read_text(), "not-a-bundle")
             target.unlink()
 
             target.symlink_to("missing")
-            self.assertIn("real Kabe.app", run_install(invalid, expected=1))
+            self.assertIn("real Kabe.app", run_install(invalid, expected=1).stderr)
             target.unlink()
 
             run_install(invalid, expected=1)
             self.assertEqual(list(apps.iterdir()), [])
 
-            # Clean initial install followed by clean replacement of an existing bundle.
-            run_install(archive, expected=0)
+            # Clean initial install does not reload WallpaperAgent.
+            self.assertNotIn("Reloading WallpaperAgent", run_install(archive, expected=0).stdout)
             marker = target / "Contents/stale-marker"
             marker.write_text("old")
-            run_install(archive, expected=0)
+            # Reinstall while Kabe is not active in Index.plist skips WallpaperAgent reload.
+            self.assertNotIn("Reloading WallpaperAgent", run_install(archive, expected=0).stdout)
             self.assertFalse(marker.exists())
             subprocess.run(["codesign", "--verify", "--deep", "--strict", target], check=True)
+
+            # Reinstall while Kabe is active in Index.plist triggers WallpaperAgent reload.
+            store = home / "Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+            store.parent.mkdir(parents=True)
+            store.write_bytes(plistlib.dumps({"Provider": "com.zillydev.kabe.wallpaper"}))
+            self.assertIn("Reloading WallpaperAgent", run_install(archive, expected=0).stdout)
 
     def test_generated_bundle_contract(self):
         app = bundle.OUTPUT / "Kabe.app"
