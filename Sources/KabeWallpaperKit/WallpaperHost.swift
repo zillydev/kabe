@@ -9,11 +9,16 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
 @MainActor final class WallpaperHost {
   private let directory: URL
   private let diagnostics: Bool?
-  private var renderer: VideoRenderer?
+  private let stallTimeout: Duration
+  private let stallRecoveryDelay: Duration
+  var renderer: VideoRenderer?
   private var observation: DesktopObservation?
   private var request: WallpaperRequest?
   private var stills: [String: WallpaperSnapshot] = [:]
   private var surfaces: [String: RemoteSurface] = [:]
+  private var stallRecoveries = 0
+  private var lastStallRecovery: ContinuousClock.Instant?
+  private var stallRecoveryTask: Task<Void, Never>?
 
   static let shared: WallpaperHost = {
     let host = WallpaperHost(
@@ -27,9 +32,16 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
     return host
   }()
 
-  init(directory: URL, diagnostics: Bool? = nil) {
+  init(
+    directory: URL,
+    diagnostics: Bool? = nil,
+    stallTimeout: Duration = .milliseconds(500),
+    stallRecoveryDelay: Duration = .milliseconds(250)
+  ) {
     self.directory = directory
     self.diagnostics = diagnostics
+    self.stallTimeout = stallTimeout
+    self.stallRecoveryDelay = stallRecoveryDelay
   }
 
   private var diagnosticsEnabled: Bool {
@@ -77,7 +89,31 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
   }
 
   deinit {
+    stallRecoveryTask?.cancel()
     renderer?.stop()
+  }
+
+  private func scheduleStallRecovery() {
+    guard renderer?.hasFailed == true, !surfaces.isEmpty else { return }
+    let now = ContinuousClock.now
+    if let last = lastStallRecovery, now - last > .seconds(30) {
+      stallRecoveries = 0
+    }
+    guard stallRecoveries < 3 else {
+      log.error("Wallpaper renderer stalled repeatedly; skipping automatic rebuild")
+      return
+    }
+    stallRecoveries += 1
+    lastStallRecovery = now
+    log.warning(
+      "Rebuilding wallpaper renderer after display layer stall (attempt \(self.stallRecoveries))")
+    stallRecoveryTask?.cancel()
+    let delay = stallRecoveryDelay
+    stallRecoveryTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: delay)
+      guard !Task.isCancelled, let self, self.renderer?.hasFailed == true else { return }
+      self.applyControl()
+    }
   }
 
   private func liveObservation() -> DesktopObservation? {
@@ -101,6 +137,10 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
       let next = try selection()
       if next.video != request?.video || surfaces.isEmpty {
         stills.removeAll()
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
+        stallRecoveries = 0
+        lastStallRecovery = nil
       }
       request = next
     } catch {
@@ -131,14 +171,18 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
             for surface in self.surfaces.values { surface.setVideoTransform(transform) }
             CATransaction.commit()
           }
+          let onStall: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in self?.scheduleStallRecovery() }
+          }
           if diagnosticsEnabled {
             renderer = try VideoRenderer(
-              url: url, onTransform: applyTransform,
+              url: url, stallTimeout: stallTimeout, onTransform: applyTransform, onStall: onStall,
               publish: { [weak self] in
                 Task { @MainActor in self?.publishStatus() }
               })
           } else {
-            renderer = try VideoRenderer(url: url, onTransform: applyTransform)
+            renderer = try VideoRenderer(
+              url: url, stallTimeout: stallTimeout, onTransform: applyTransform, onStall: onStall)
           }
         } catch {
           log.error("Video clock: \(error.localizedDescription, privacy: .public)")

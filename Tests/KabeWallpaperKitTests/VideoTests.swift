@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import QuartzCore
 import Testing
+import os
 
 @testable import KabeWallpaperKit
 
@@ -18,6 +19,196 @@ import Testing
   }
   _ = try loop.append(t(42), duration: t(20))
   #expect(throws: CocoaError.self) { try loop.append(t(42), duration: t(20)) }
+}
+
+@Test func loopTimelineReanchorsWhenClockAdvances() throws {
+  var loop = LoopTimeline()
+  func t(_ value: Int64) -> CMTime { CMTime(value: value, timescale: 600) }
+  #expect(try loop.append(t(100), duration: t(20)) == t(0))
+  #expect(try loop.append(t(120), duration: t(20)) == t(20))
+  #expect(loop.end == t(40))
+  let ignoredPast = loop.reanchor(to: t(30))
+  #expect(!ignoredPast)
+  let ignoredEqual = loop.reanchor(to: t(40))
+  #expect(!ignoredEqual)
+  let reanchored = loop.reanchor(to: t(600))
+  #expect(reanchored)
+  #expect(loop.end == t(600))
+  #expect(try loop.append(t(140), duration: t(20)) == t(600))
+  #expect(try loop.append(t(160), duration: t(20)) == t(620))
+}
+
+private final class FakeSampleBufferTarget: SampleBufferTarget, @unchecked Sendable {
+  private let lock = NSLock()
+  private var ready = true
+  private var flushes = 0
+  private var enqueuedPTS: [Double] = []
+  private var stallAfterFrames: Int?
+  private let recoverOnFlush: Bool
+  private let onFlush: (@Sendable () -> Void)?
+
+  init(
+    stallAfterFrames: Int? = nil, recoverOnFlush: Bool = true,
+    onFlush: (@Sendable () -> Void)? = nil
+  ) {
+    self.stallAfterFrames = stallAfterFrames
+    self.recoverOnFlush = recoverOnFlush
+    self.onFlush = onFlush
+  }
+
+  var isReadyForMoreMediaData: Bool { lock.withLock { ready } }
+  var requiresFlushToResumeDecoding: Bool { false }
+  var status: AVQueuedSampleBufferRenderingStatus { .rendering }
+  var error: (any Error)? { nil }
+  var flushCount: Int { lock.withLock { flushes } }
+  var timestamps: [Double] { lock.withLock { enqueuedPTS } }
+
+  func setReady(_ value: Bool) {
+    lock.withLock { ready = value }
+  }
+
+  func enqueue(_ sampleBuffer: CMSampleBuffer) {
+    lock.withLock {
+      enqueuedPTS.append(CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds)
+      if let limit = stallAfterFrames, enqueuedPTS.count == limit {
+        ready = false
+        stallAfterFrames = nil
+      }
+    }
+  }
+
+  func flush() {
+    lock.withLock {
+      flushes += 1
+      if recoverOnFlush { ready = true }
+    }
+    onFlush?()
+  }
+}
+
+@Test @MainActor func stalledRendererFlushesAndReanchors() async throws {
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    UUID().uuidString + ".mp4")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try await MovieFixture.write(to: url, width: 160, height: 90, frames: 48)
+  let renderer = try VideoRenderer(url: url, stallTimeout: .milliseconds(200))
+  defer { renderer.stop() }
+  let clock = renderer.clock
+  let flushTime = OSAllocatedUnfairLock<Double?>(initialState: nil)
+  let target = FakeSampleBufferTarget(
+    stallAfterFrames: 6, recoverOnFlush: true,
+    onFlush: {
+      flushTime.withLock { $0 = CMTimebaseGetTime(clock).seconds }
+    })
+  renderer.configureTargets([target], reasons: [])
+  try await waitFor { target.flushCount >= 1 && target.timestamps.count >= 12 }
+  #expect(renderer.stallFlushCount >= 1)
+  #expect(renderer.status.error == nil)
+  #expect(renderer.status.rate == 1)
+  let stamps = target.timestamps
+  #expect(stamps.count >= 12)
+  for index in 1..<stamps.count {
+    #expect(stamps[index] > stamps[index - 1])
+  }
+  let flushedAt = try #require(flushTime.withLock { $0 })
+  // Resumed frame lands at or after the clock time at flush instead of stamping stale past PTS.
+  #expect(stamps[6] >= flushedAt)
+  #expect(stamps[6] - stamps[5] > 1.0 / 24.0)
+}
+
+@Test @MainActor func permanentlyStalledRendererFailsAndNotifies() async throws {
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    UUID().uuidString + ".mp4")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try await MovieFixture.write(to: url, width: 160, height: 90, frames: 24)
+  let target = FakeSampleBufferTarget(stallAfterFrames: 3, recoverOnFlush: false)
+  let stallCallbacks = OSAllocatedUnfairLock(initialState: 0)
+  let renderer = try VideoRenderer(
+    url: url, stallTimeout: .milliseconds(60),
+    onStall: { stallCallbacks.withLock { $0 += 1 } })
+  defer { renderer.stop() }
+  renderer.configureTargets([target], reasons: [])
+  try await waitFor { renderer.hasFailed && stallCallbacks.withLock { $0 == 1 } }
+  #expect(target.flushCount == 1)
+  #expect(renderer.stallFlushCount == 1)
+  #expect(renderer.status.rate == 0)
+  #expect(renderer.status.error != nil)
+}
+
+@Test @MainActor func pauseDuringTransientBackpressureDoesNotStall() async throws {
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    UUID().uuidString + ".mp4")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try await MovieFixture.write(to: url, width: 160, height: 90, frames: 36)
+  let target = FakeSampleBufferTarget(stallAfterFrames: 4, recoverOnFlush: true)
+  let renderer = try VideoRenderer(
+    url: url, teardownDelay: .seconds(5), stallTimeout: .milliseconds(80))
+  defer { renderer.stop() }
+  renderer.configureTargets([target], reasons: [])
+  try await waitFor { target.timestamps.count >= 4 && !target.isReadyForMoreMediaData }
+  renderer.configureTargets([target], reasons: [.coverage])
+  try await Task.sleep(for: .milliseconds(250))
+  #expect(target.flushCount == 0)
+  #expect(!renderer.hasFailed)
+  target.setReady(true)
+  renderer.configureTargets([target], reasons: [])
+  try await waitFor { target.timestamps.count >= 10 }
+  #expect(target.flushCount == 0)
+  #expect(renderer.status.error == nil)
+}
+
+@Test @MainActor func wallpaperHostRebuildsRendererAfterPermanentStall() async throws {
+  try #require(WallpaperFramework.loadError == nil)
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let id = UUID().uuidString
+  try await MovieFixture.write(
+    to: directory.appendingPathComponent(id + ".mp4"), width: 160, height: 90, frames: 36)
+  let control = directory.appendingPathComponent("control.json")
+  let message = #"{"id":"play","video":{"id":"\#(id)","container":"mp4","name":"movie.mp4"}}"#
+  try Data(message.utf8).write(to: control, options: .atomic)
+  let host = WallpaperHost(
+    directory: directory, diagnostics: true, stallTimeout: .milliseconds(60),
+    stallRecoveryDelay: .milliseconds(50))
+  _ = try host.acquire("desktop" as NSString, request: nil)
+  defer { try? host.invalidate("desktop" as NSString) }
+  try await waitFor { (host.renderer?.status.frames ?? 0) >= 4 }
+  let initial = try #require(host.renderer)
+  let stuck = FakeSampleBufferTarget(recoverOnFlush: false)
+  stuck.setReady(false)
+  initial.configureTargets([stuck], reasons: [])
+  try await waitFor {
+    guard let current = host.renderer, current !== initial else { return false }
+    return current.status.frames >= 4 && current.status.rate == 1 && current.status.error == nil
+  }
+  #expect(initial.hasFailed)
+  #expect(stuck.flushCount == 1)
+}
+
+@Test @MainActor func clockJumpMidPlaybackReanchorsTimeline() async throws {
+  try #require(WallpaperFramework.loadError == nil)
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    UUID().uuidString + ".mp4")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try await MovieFixture.write(to: url, width: 160, height: 90, frames: 48)
+  let renderer = try VideoRenderer(url: url)
+  defer { renderer.stop() }
+  let surface = try RemoteSurface(destination: Destination(request: nil))
+  let layer = surface.displayLayer(clock: renderer.clock)
+  CATransaction.flush()
+  renderer.configure([layer], reasons: [])
+  try await waitFor { renderer.status.frames >= 6 }
+  let before = renderer.status
+  let jumped = CMTime(seconds: before.seconds + 5.0, preferredTimescale: 600)
+  try #require(CMTimebaseSetTime(renderer.clock, time: jumped) == noErr)
+  try await Task.sleep(for: .milliseconds(350))
+  let after = renderer.status
+  #expect(after.error == nil)
+  #expect(after.rate == 1)
+  // Re-anchoring avoids bursting ~120 stale frames to catch up across the 5-second jump.
+  #expect(after.frames > before.frames)
+  #expect(after.frames - before.frames < 30)
 }
 
 @Test func frameReorderQueueSortsBFrames() throws {

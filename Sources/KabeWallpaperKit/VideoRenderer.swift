@@ -2,12 +2,36 @@ import AVFoundation
 import Foundation
 import KabeCore
 import VideoToolbox
+import os
+
+private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "video")
+
+protocol SampleBufferTarget: AnyObject {
+  var isReadyForMoreMediaData: Bool { get }
+  var requiresFlushToResumeDecoding: Bool { get }
+  var status: AVQueuedSampleBufferRenderingStatus { get }
+  var error: (any Error)? { get }
+  func enqueue(_ sampleBuffer: CMSampleBuffer)
+  func flush()
+}
+
+extension AVSampleBufferVideoRenderer: SampleBufferTarget {}
+
+enum VideoRendererError: LocalizedError, Sendable {
+  case stalled
+
+  var errorDescription: String? {
+    switch self {
+    case .stalled: "Display layer remained unready for media data after flush"
+    }
+  }
+}
 
 struct LoopTimeline {
   private var first: CMTime?
   private var previous: CMTime?
   private var offset = CMTime.zero
-  private var end = CMTime.zero
+  private(set) var end = CMTime.zero
 
   mutating func append(_ pts: CMTime, duration: CMTime) throws -> CMTime {
     guard pts.isNumeric, previous.map({ $0 < pts }) ?? true else {
@@ -36,6 +60,15 @@ struct LoopTimeline {
     offset = end
     first = nil
     previous = nil
+  }
+
+  mutating func reanchor(to time: CMTime) -> Bool {
+    guard time.isNumeric, time > end else { return false }
+    offset = time
+    end = time
+    first = nil
+    previous = nil
+    return true
   }
 }
 
@@ -273,8 +306,9 @@ final class VideoRenderer: @unchecked Sendable {
   let url: URL
   let clock: CMTimebase
   private let teardownDelay: Duration
+  private let stallTimeout: Duration
   private let lock = NSLock()
-  private var targets: [AVSampleBufferVideoRenderer] = []
+  private var targets: [any SampleBufferTarget] = []
   private var task: Task<Void, Never>?
   private var teardownTask: Task<Void, Never>?
   private var playback = Playback()
@@ -290,19 +324,25 @@ final class VideoRenderer: @unchecked Sendable {
   private var orientation = CGAffineTransform.identity
   private var decoderActive = false
   private var decoderReleases = 0
+  private var stallFlushes = 0
   private var lastSeekResume: Double?
   private let publish: (@Sendable () -> Void)?
   private let onTransform: (@MainActor @Sendable (CGAffineTransform) -> Void)?
+  private let onStall: (@Sendable () -> Void)?
 
   init(
     url: URL,
     teardownDelay: Duration = .milliseconds(800),
+    stallTimeout: Duration = .milliseconds(500),
     onTransform: (@MainActor @Sendable (CGAffineTransform) -> Void)? = nil,
+    onStall: (@Sendable () -> Void)? = nil,
     publish: (@Sendable () -> Void)? = nil
   ) throws {
     self.url = url
     self.teardownDelay = teardownDelay
+    self.stallTimeout = stallTimeout
     self.onTransform = onTransform
+    self.onStall = onStall
     self.publish = publish
     var value: CMTimebase?
     guard
@@ -316,6 +356,7 @@ final class VideoRenderer: @unchecked Sendable {
   var hasFailed: Bool { lock.withLock { failure != nil } }
   var isDecoderActive: Bool { lock.withLock { decoderActive } }
   var decoderReleaseCount: Int { lock.withLock { decoderReleases } }
+  var stallFlushCount: Int { lock.withLock { stallFlushes } }
   var lastResumeTimeSeconds: Double? { lock.withLock { lastSeekResume } }
   var orientationTransform: CGAffineTransform { lock.withLock { orientation } }
 
@@ -338,10 +379,16 @@ final class VideoRenderer: @unchecked Sendable {
   }
 
   @MainActor func configure(_ layers: [AVSampleBufferDisplayLayer], reasons: PauseReasons) {
+    configureTargets(layers.map(\.sampleBufferRenderer), reasons: reasons)
+  }
+
+  @MainActor func configureTargets(
+    _ nextTargets: [any SampleBufferTarget], reasons: PauseReasons
+  ) {
     lock.withLock {
       guard !stopped else { return }
       let wasPaused = paused
-      targets = layers.map { $0.sampleBufferRenderer }
+      targets = nextTargets
       playback.reasons = reasons
       updateRate()
       if !paused {
@@ -406,12 +453,21 @@ final class VideoRenderer: @unchecked Sendable {
     }
   }
 
-  private enum ReadyState {
-    case proceed
+  private enum ReadyState: Equatable {
+    case proceed(flushed: Bool)
     case releaseDecoder
   }
 
+  private enum TargetCheck {
+    case empty
+    case ready(flushed: Bool)
+    case unready(flushed: Bool)
+  }
+
   private func ready(hasActiveDecoder: Bool) async throws -> ReadyState {
+    var stallStart: ContinuousClock.Instant?
+    var flushedForStall = false
+    var didFlush = false
     while true {
       try Task.checkCancellation()
       let decision: ReadyState? = lock.withLock {
@@ -419,10 +475,12 @@ final class VideoRenderer: @unchecked Sendable {
           if hasActiveDecoder && shouldReleaseDecoder { return .releaseDecoder }
           return nil
         }
-        return .proceed
+        return .proceed(flushed: false)
       }
       if decision == .releaseDecoder { return .releaseDecoder }
       if decision == nil {
+        stallStart = nil
+        flushedForStall = false
         await withCheckedContinuation { continuation in
           lock.withLock {
             if paused && !stopped && !(hasActiveDecoder && shouldReleaseDecoder) {
@@ -434,18 +492,67 @@ final class VideoRenderer: @unchecked Sendable {
         }
         continue
       }
-      let canEnqueue = try lock.withLock {
+      let check: TargetCheck = try lock.withLock {
+        var flushedAny = false
         for target in targets {
           if target.requiresFlushToResumeDecoding {
             target.flush()
+            flushedAny = true
           }
           if target.status == .failed {
             throw target.error ?? CocoaError(.fileReadCorruptFile)
           }
         }
-        return !targets.isEmpty && targets.allSatisfy(\.isReadyForMoreMediaData)
+        if targets.isEmpty { return .empty }
+        return targets.allSatisfy(\.isReadyForMoreMediaData)
+          ? .ready(flushed: flushedAny)
+          : .unready(flushed: flushedAny)
       }
-      if canEnqueue { return .proceed }
+      switch check {
+      case .ready(let flushed):
+        return .proceed(flushed: didFlush || flushed)
+      case .empty:
+        stallStart = nil
+        flushedForStall = false
+      case .unready(let flushed):
+        if flushed { didFlush = true }
+        let now = ContinuousClock.now
+        if stallStart == nil {
+          stallStart = now
+        } else if let start = stallStart, now - start >= stallTimeout {
+          if !flushedForStall {
+            let flushedStall = lock.withLock { () -> Bool in
+              guard !paused || frames == 0, !stopped else { return false }
+              var flushedCount = 0
+              for target in targets where !target.isReadyForMoreMediaData {
+                target.flush()
+                flushedCount += 1
+              }
+              if flushedCount > 0 { stallFlushes += 1 }
+              return flushedCount > 0
+            }
+            if flushedStall {
+              log.warning("Flushed stalled display layer after waiting for media readiness")
+              flushedForStall = true
+              didFlush = true
+              stallStart = now
+            } else {
+              stallStart = nil
+            }
+          } else {
+            let stillStalled = lock.withLock {
+              (!paused || frames == 0) && !stopped && !targets.isEmpty
+                && !targets.allSatisfy(\.isReadyForMoreMediaData)
+            }
+            if stillStalled {
+              log.error("Display layer stayed unready for media data after flush")
+              throw VideoRendererError.stalled
+            }
+            stallStart = nil
+            flushedForStall = false
+          }
+        }
+      }
       try await Task.sleep(for: .milliseconds(8))
     }
   }
@@ -477,11 +584,16 @@ final class VideoRenderer: @unchecked Sendable {
       var nextReport = 0.0
       var resumeTime: CMTime?
       var lastAssetEnd = CMTime.zero
+      var needsReanchor = false
 
       while true {
-        if case .releaseDecoder = try await ready(hasActiveDecoder: false) { continue }
+        switch try await ready(hasActiveDecoder: false) {
+        case .releaseDecoder: continue
+        case .proceed(let flushed):
+          if flushed { needsReanchor = true }
+        }
         let reader = try AVAssetReader(asset: asset)
-        let isPartialPass = resumeTime != nil
+        var isPartialPass = resumeTime != nil
         if let seekTo = resumeTime {
           reader.timeRange = CMTimeRange(start: seekTo, duration: .positiveInfinity)
           lock.withLock { lastSeekResume = seekTo.seconds }
@@ -501,25 +613,37 @@ final class VideoRenderer: @unchecked Sendable {
 
         func deliver(_ entry: FrameReorderQueue.Entry) async throws -> Bool {
           if let seekTarget, entry.pts < seekTarget { return false }
-          var nextTimeline = timeline
-          let pts = try nextTimeline.append(entry.pts, duration: entry.duration)
           let desc = try decoder.formatDescription(for: entry.buffer)
+          var reanchored = false
+          var pts = CMTime.zero
           while true {
-            if case .releaseDecoder = try await ready(hasActiveDecoder: true) {
+            switch try await ready(hasActiveDecoder: true) {
+            case .releaseDecoder:
               return true
+            case .proceed(let flushed):
+              if flushed { needsReanchor = true }
             }
-            let lead = pts.seconds - CMTimebaseGetTime(clock).seconds
+            let now = CMTimebaseGetTime(clock)
+            var nextTimeline = timeline
+            let shouldReanchor = needsReanchor || now.seconds - nextTimeline.end.seconds > 0.25
+            reanchored = shouldReanchor && nextTimeline.reanchor(to: now)
+            pts = try nextTimeline.append(entry.pts, duration: entry.duration)
+            let lead = pts.seconds - now.seconds
             if lead > 0.12 {
               try await Task.sleep(for: .seconds(max(0.01, min(lead - 0.06, 0.12))))
               continue
             }
             let accepted = try enqueue(
-              entry.buffer, format: desc, duration: entry.duration, at: pts, firstFrame: firstFrame,
-              transform: trackTransform)
-            if accepted { break }
+              entry.buffer, format: desc, duration: entry.duration, at: pts,
+              firstFrame: firstFrame && !reanchored, transform: trackTransform)
+            if accepted {
+              // Commit timeline progression only after the frame is enqueued on all active surfaces.
+              timeline = nextTimeline
+              needsReanchor = false
+              if reanchored { isPartialPass = true }
+              break
+            }
           }
-          // Commit timeline progression only after the frame is enqueued on all active surfaces.
-          timeline = nextTimeline
           firstFrame = false
           deliveredInPass = true
           lastAssetEnd = entry.pts + entry.duration
@@ -531,10 +655,13 @@ final class VideoRenderer: @unchecked Sendable {
         }
 
         while let sample = try await provider.next() {
-          if case .releaseDecoder = try await ready(hasActiveDecoder: true) {
+          switch try await ready(hasActiveDecoder: true) {
+          case .releaseDecoder:
             releasedForPause = true
-            break
+          case .proceed(let flushed):
+            if flushed { needsReanchor = true }
           }
+          if releasedForPause { break }
           let skip = seekTarget.map { sample.presentationTimeStamp < $0 } ?? false
           let needFirst = lock.withLock { frames == 0 }
           let decoded = try sample.withUnsafeSampleBuffer { buffer in
@@ -591,6 +718,9 @@ final class VideoRenderer: @unchecked Sendable {
         updateRate()
       }
       publish?()
+      if error is VideoRendererError {
+        onStall?()
+      }
     }
   }
 
