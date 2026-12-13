@@ -20,6 +20,32 @@ import Testing
   #expect(throws: CocoaError.self) { try loop.append(t(42), duration: t(20)) }
 }
 
+@Test func frameReorderQueueSortsBFrames() throws {
+  var buffer: CVPixelBuffer?
+  try #require(
+    CVPixelBufferCreate(
+      kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+  let pixel = try #require(buffer)
+  func t(_ v: Int64) -> CMTime { CMTime(value: v, timescale: 600) }
+  var queue = FrameReorderQueue()
+  // No B-frames: immediate zero-depth pass-through.
+  queue.observeInput(pts: t(10), dts: t(10))
+  queue.push(.init(pts: t(10), duration: t(20), buffer: pixel))
+  #expect(queue.popReady().map(\.pts) == [t(10)])
+
+  // B-frame stream (PTS > DTS): reorders out-of-order frames into strict PTS order.
+  var emitted: [CMTime] = []
+  for (pts, dts) in [
+    (100, 100), (160, 120), (120, 140), (140, 160), (220, 180), (180, 200), (200, 220),
+  ] {
+    queue.observeInput(pts: t(Int64(pts)), dts: t(Int64(dts)))
+    queue.push(.init(pts: t(Int64(pts)), duration: t(20), buffer: pixel))
+    emitted.append(contentsOf: queue.popReady().map(\.pts))
+  }
+  emitted.append(contentsOf: queue.popReady(flushAll: true).map(\.pts))
+  #expect(emitted == [100, 120, 140, 160, 180, 200, 220].map { t(Int64($0)) })
+}
+
 @MainActor private func waitFor(_ condition: () throws -> Bool) async throws {
   let deadline = ContinuousClock.now + .seconds(6)
   while try !condition() {
@@ -65,6 +91,18 @@ import Testing
   renderer.configure([layer], reasons: [])
   try await waitFor { renderer.status.frames > frozen.frames }
   #expect(renderer.status.seconds > frozen.seconds)
+  // Hold paused long enough to exercise decoder teardown and seek-based resume.
+  renderer.configure([layer], reasons: [.coverage])
+  let longFrozen = renderer.status
+  try await Task.sleep(for: .milliseconds(1050))
+  #expect(layer.isReadyForDisplay)
+  #expect(renderer.status.frames == longFrozen.frames)
+  #expect(renderer.status.seconds == longFrozen.seconds)
+  #expect(renderer.snapshotFrame != nil)
+  renderer.configure([layer], reasons: [])
+  try await waitFor { renderer.status.frames > longFrozen.frames + 12 }
+  #expect(renderer.status.seconds > longFrozen.seconds)
+  #expect(renderer.status.error == nil)
   renderer.configure([layer], reasons: [.coverage])
   renderer.stop()
   let end = renderer.status
