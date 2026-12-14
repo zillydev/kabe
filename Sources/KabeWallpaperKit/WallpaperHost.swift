@@ -72,8 +72,10 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
 
   func update(_ id: NSObject?, request: NSObject?) throws {
     let key = try key(id)
-    surfaces[key]?.resize(Destination(request: request))
-    stills.removeValue(forKey: key)
+    if let destination = Destination.parse(request) {
+      surfaces[key]?.resize(destination)
+      stills.removeValue(forKey: key)
+    }
     applyControl()
   }
 
@@ -82,6 +84,10 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
     surfaces.removeValue(forKey: key)
     stills.removeValue(forKey: key)
     applyControl()
+  }
+
+  func surface(for id: NSObject?) -> RemoteSurface? {
+    (try? key(id)).flatMap { surfaces[$0] }
   }
 
   func refresh() {

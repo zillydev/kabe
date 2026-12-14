@@ -8,7 +8,7 @@ import os
 
 private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "surface")
 
-struct Destination {
+struct Destination: Equatable {
   let size: CGSize
   let scale: CGFloat
   let display: CGDirectDisplayID
@@ -20,24 +20,45 @@ struct Destination {
   }
 
   init(request: NSObject?) {
-    let displayID = CGMainDisplayID()
-    let inner = request.flatMap { Mirror(reflecting: $0).children.first?.value }
-    let destination = inner.flatMap { Mirror(reflecting: $0).descendant("destination") }
-    let fields = destination.map { Mirror(reflecting: $0) }
+    self = Destination.parse(request) ?? Destination.mainDisplayFallback()
+  }
+
+  static func mainDisplayFallback() -> Destination {
+    let display = CGMainDisplayID()
+    return Destination(size: CGDisplayBounds(display).size, scale: 1, display: display)
+  }
+
+  static func parse(_ request: NSObject?) -> Destination? {
+    guard let request else { return nil }
+    let fields = destinationValue(in: request).map { Mirror(reflecting: $0) }
     let extractedDisplay = fields?.descendant("directDisplayID") as? UInt32
+    let hasDisplayField = fields?.descendant("directDisplayID") != nil
     let requestedSize = fields?.descendant("size") as? CGSize
     let extractedScale = fields?.descendant("scaleFactor") as? CGFloat
-    if let request,
-      extractedDisplay == nil || requestedSize == nil || extractedScale == nil
-    {
+    guard let requestedSize, requestedSize.width > 0, requestedSize.height > 0,
+      let extractedScale, extractedScale > 0, hasDisplayField
+    else {
       log.warning(
-        "Unexpected destination fields on \(NSStringFromClass(type(of: request)), privacy: .public); falling back to main display defaults"
+        "Unexpected destination fields on \(NSStringFromClass(type(of: request)), privacy: .public)"
       )
+      return nil
     }
-    display = extractedDisplay ?? displayID
-    let requested = requestedSize ?? .zero
-    size = requested.width > 0 && requested.height > 0 ? requested : CGDisplayBounds(display).size
-    scale = extractedScale ?? 1
+    return Destination(
+      size: requestedSize, scale: extractedScale, display: extractedDisplay ?? CGMainDisplayID())
+  }
+
+  // Creation requests store rawValue directly, while update requests wrap it in XPCBox.
+  private static func destinationValue(in request: Any) -> Any? {
+    var current: Any = request
+    for _ in 0..<3 {
+      let mirror = Mirror(reflecting: current)
+      if let destination = mirror.descendant("destination") {
+        return destination
+      }
+      guard let next = mirror.children.first?.value else { return nil }
+      current = next
+    }
+    return nil
   }
 }
 
@@ -113,9 +134,12 @@ struct Destination {
   }
 
   func resize(_ destination: Destination) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
     layer.frame = CGRect(origin: .zero, size: destination.size)
     layer.contentsScale = destination.scale
     if let video { layoutVideo(video) }
+    CATransaction.commit()
   }
 
   func reply() throws -> NSObject {

@@ -103,6 +103,10 @@ class DesktopTests(unittest.TestCase):
             check_log(log.replace("Encoded snapshot", ""))
         with self.assertRaisesRegex(ValueError, "wire signature"):
             check_log(log + " received an undecodable message")
+        with self.assertRaisesRegex(ValueError, "destination fields"):
+            check_log(
+                log + "\nUnexpected destination fields on WallpaperUpdateRequestXPC"
+            )
         with self.assertRaisesRegex(ValueError, "Applied video"):
             check_log(log.removesuffix(", Applied video"))
 

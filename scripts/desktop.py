@@ -52,6 +52,10 @@ def find_tile(screen):
 def check_log(log):
     if "received an undecodable message" in log:
         raise ValueError("Match the XPC method and reply types to WallpaperAgent's wire signature")
+    if "Unexpected destination fields" in log:
+        raise ValueError(
+            "Unwrap WallpaperCreationRequestXPC and WallpaperUpdateRequestXPC destination fields without falling back"
+        )
     if any(
         "ERROR -" in line and "snapshot" in line.lower() and "com.zillydev.kabe.wallpaper" in line
         for line in log.splitlines()
