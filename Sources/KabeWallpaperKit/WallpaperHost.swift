@@ -10,19 +10,25 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
   private let directory: URL
   private let diagnostics: Bool?
   private let stallTimeout: Duration
-  private let stallRecoveryDelay: Duration
+  private let recoveryDelay: Duration
+  private let companionCheckInterval: Duration
+  private let displayIsAsleep: @MainActor () -> Bool
+  private let openCompanion: (@MainActor () -> Void)?
   var renderer: VideoRenderer?
   private var observation: DesktopObservation?
   private var request: WallpaperRequest?
   private var stills: [String: WallpaperSnapshot] = [:]
   private var surfaces: [String: RemoteSurface] = [:]
-  private var stallRecoveries = 0
-  private var lastStallRecovery: ContinuousClock.Instant?
-  private var stallRecoveryTask: Task<Void, Never>?
+  private var recoveries = 0
+  private var lastRecovery: ContinuousClock.Instant?
+  private var recoveryTask: Task<Void, Never>?
+  private var companionWatch: Task<Void, Never>?
+  private var reopenings: [ContinuousClock.Instant] = []
 
   static let shared: WallpaperHost = {
     let host = WallpaperHost(
-      directory: URL(fileURLWithPath: WallpaperRequest.directory, isDirectory: true))
+      directory: URL(fileURLWithPath: WallpaperRequest.directory, isDirectory: true),
+      openCompanion: CompanionApp.open)
     for name in [WallpaperRequest.notification, DesktopObservation.notification] {
       CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(host).toOpaque(),
@@ -36,12 +42,20 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
     directory: URL,
     diagnostics: Bool? = nil,
     stallTimeout: Duration = .milliseconds(500),
-    stallRecoveryDelay: Duration = .milliseconds(250)
+    recoveryDelay: Duration = .milliseconds(250),
+    companionCheckInterval: Duration = .seconds(5),
+    displayIsAsleep: @escaping @MainActor () -> Bool = {
+      CGDisplayIsAsleep(CGMainDisplayID()) != 0
+    },
+    openCompanion: (@MainActor () -> Void)? = nil
   ) {
     self.directory = directory
     self.diagnostics = diagnostics
     self.stallTimeout = stallTimeout
-    self.stallRecoveryDelay = stallRecoveryDelay
+    self.recoveryDelay = recoveryDelay
+    self.companionCheckInterval = companionCheckInterval
+    self.displayIsAsleep = displayIsAsleep
+    self.openCompanion = openCompanion
   }
 
   private var diagnosticsEnabled: Bool {
@@ -95,42 +109,91 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
   }
 
   deinit {
-    stallRecoveryTask?.cancel()
+    recoveryTask?.cancel()
+    companionWatch?.cancel()
     renderer?.stop()
   }
 
-  private func scheduleStallRecovery() {
+  private func scheduleRecovery() {
     guard renderer?.hasFailed == true, !surfaces.isEmpty else { return }
     let now = ContinuousClock.now
-    if let last = lastStallRecovery, now - last > .seconds(30) {
-      stallRecoveries = 0
+    if let last = lastRecovery, now - last > .seconds(30) {
+      recoveries = 0
     }
-    guard stallRecoveries < 3 else {
-      log.error("Wallpaper renderer stalled repeatedly; skipping automatic rebuild")
+    guard recoveries < 3 else {
+      log.error("Wallpaper renderer failed repeatedly; skipping automatic rebuild")
       return
     }
-    stallRecoveries += 1
-    lastStallRecovery = now
+    recoveries += 1
+    lastRecovery = now
     log.warning(
-      "Rebuilding wallpaper renderer after display layer stall (attempt \(self.stallRecoveries))")
-    stallRecoveryTask?.cancel()
-    let delay = stallRecoveryDelay
-    stallRecoveryTask = Task { @MainActor [weak self] in
+      "Rebuilding failed wallpaper renderer (attempt \(self.recoveries))")
+    recoveryTask?.cancel()
+    let delay = recoveryDelay
+    recoveryTask = Task { @MainActor [weak self] in
       try? await Task.sleep(for: delay)
       guard !Task.isCancelled, let self, self.renderer?.hasFailed == true else { return }
       self.applyControl()
     }
   }
 
-  private func liveObservation() -> DesktopObservation? {
-    // The monitor holds an exclusive directory lock for its lifetime. Ignore orphaned files.
+  // The monitor holds an exclusive directory lock for its lifetime. Taking that lock to test it could
+  // turn away a companion that starts at the same moment, so ask who holds it instead.
+  private var companionIsRunning: Bool {
     let fd = open(directory.path, O_RDONLY | O_CLOEXEC)
-    guard fd >= 0 else { return nil }
+    guard fd >= 0 else { return false }
     defer { close(fd) }
-    guard flock(fd, LOCK_SH | LOCK_NB) != 0, errno == EWOULDBLOCK,
+    var lock = flock()
+    lock.l_type = Int16(F_RDLCK)
+    lock.l_whence = Int16(SEEK_SET)
+    return fcntl(fd, F_GETLK, &lock) == 0 && lock.l_type != Int16(F_UNLCK)
+  }
+
+  private func liveObservation() -> DesktopObservation? {
+    guard companionIsRunning,
       let data = try? Data(contentsOf: directory.appendingPathComponent("desktop.json"))
     else { return nil }
     return try? JSONDecoder().decode(DesktopObservation.self, from: data)
+  }
+
+  // A companion that dies announces nothing, so its last pause would hold until the next XPC call.
+  private func watchCompanion() {
+    guard !surfaces.isEmpty else {
+      companionWatch?.cancel()
+      companionWatch = nil
+      return
+    }
+    guard observation != nil, companionWatch == nil else { return }
+    let interval = companionCheckInterval
+    companionWatch = Task { [weak self] in
+      var missed = 0
+      while true {
+        try? await Task.sleep(for: interval, tolerance: interval / 2)
+        guard !Task.isCancelled, let self else { return }
+        if self.companionIsRunning {
+          missed = 0
+          continue
+        }
+        // Nobody can see the wallpaper of a sleeping display, so leave it paused until it wakes.
+        guard !self.displayIsAsleep() else { continue }
+        missed += 1
+        if missed == 1 {
+          log.warning("Kabe companion stopped; ignoring its last pause state")
+          self.applyControl()
+        } else {
+          // An update stops the companion for a moment, hence the second check before this.
+          self.reopenCompanion()
+        }
+      }
+    }
+  }
+
+  private func reopenCompanion() {
+    let now = ContinuousClock.now
+    reopenings.removeAll { now - $0 > .seconds(600) }
+    guard let openCompanion, reopenings.count < 3 else { return }
+    reopenings.append(now)
+    openCompanion()
   }
 
   private func selection() throws -> WallpaperRequest {
@@ -143,17 +206,20 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
       let next = try selection()
       if next.video != request?.video || surfaces.isEmpty {
         stills.removeAll()
-        stallRecoveryTask?.cancel()
-        stallRecoveryTask = nil
-        stallRecoveries = 0
-        lastStallRecovery = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        recoveries = 0
+        lastRecovery = nil
       }
       request = next
     } catch {
       log.error("Wallpaper control: \(error.localizedDescription, privacy: .public)")
     }
     guard let request else { return }
-    observation = liveObservation()
+    let live = liveObservation()
+    // XPC calls also arrive while the display sleeps, and must not end a dead companion's pause.
+    if live != nil || observation == nil || !displayIsAsleep() { observation = live }
+    watchCompanion()
     let url = request.video.filename.map { directory.appendingPathComponent($0) }
     CATransaction.begin()
     CATransaction.setDisableActions(true)
@@ -177,18 +243,20 @@ private let log = Logger(subsystem: "com.zillydev.kabe.wallpaper", category: "wa
             for surface in self.surfaces.values { surface.setVideoTransform(transform) }
             CATransaction.commit()
           }
-          let onStall: @Sendable () -> Void = { [weak self] in
-            Task { @MainActor in self?.scheduleStallRecovery() }
+          let onFailure: @Sendable () -> Void = { [weak self] in
+            Task { @MainActor in self?.scheduleRecovery() }
           }
           if diagnosticsEnabled {
             renderer = try VideoRenderer(
-              url: url, stallTimeout: stallTimeout, onTransform: applyTransform, onStall: onStall,
+              url: url, stallTimeout: stallTimeout, onTransform: applyTransform,
+              onFailure: onFailure,
               publish: { [weak self] in
                 Task { @MainActor in self?.publishStatus() }
               })
           } else {
             renderer = try VideoRenderer(
-              url: url, stallTimeout: stallTimeout, onTransform: applyTransform, onStall: onStall)
+              url: url, stallTimeout: stallTimeout, onTransform: applyTransform,
+              onFailure: onFailure)
           }
         } catch {
           log.error("Video clock: \(error.localizedDescription, privacy: .public)")

@@ -39,9 +39,28 @@ enum ConfigSync {
     else { throw ConfigError.unsafeDirectory }
   }
 
+  // A copy of a movie locked in Finder is locked too, and can't be deleted until it is unlocked.
+  private static func removeStaged(_ name: String, in directory: URL) {
+    let path = directory.appendingPathComponent(name).path
+    try? FileManager.default.setAttributes([.immutable: false], ofItemAtPath: path)
+    try? FileManager.default.removeItem(atPath: path)
+  }
+
   private static func removeSelection(_ file: VideoFile, in directory: URL) {
-    for name in [file.filename, file.posterFilename].compactMap({ $0 }) {
-      try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+    for name in file.stagedNames { removeStaged(name, in: directory) }
+  }
+
+  // The sync lock is held, so a staged name that nothing selects is an old selection or a copy cut
+  // short with its companion.
+  private static func removeUnselected(keeping names: Set<String>, in directory: URL) {
+    let manager = FileManager.default
+    for name in (try? manager.contentsOfDirectory(atPath: directory.path)) ?? []
+    where VideoFile.isStagedName(name) && !names.contains(name) {
+      // Staging only creates regular files, so a folder or symlink with such a name is the user's.
+      let path = directory.appendingPathComponent(name).path
+      let type = try? manager.attributesOfItem(atPath: path)[.type] as? FileAttributeType
+      guard type == .typeRegular else { continue }
+      removeStaged(name, in: directory)
     }
   }
 
@@ -166,6 +185,13 @@ enum ConfigSync {
     let source = try inspect(config.video)
     let control = directory.appendingPathComponent("control.json")
     let previous = try? JSONDecoder().decode(WallpaperRequest.self, from: Data(contentsOf: control))
+    func removeLeftovers(selected: VideoFile?) {
+      let names = (selected?.stagedNames ?? []) + [source.url.lastPathComponent]
+      removeUnselected(keeping: Set(names), in: directory)
+    }
+    if previous != nil || !FileManager.default.fileExists(atPath: control.path) {
+      removeLeftovers(selected: previous?.video)
+    }
 
     let id = UUID().uuidString
     let video: VideoFile
@@ -200,9 +226,7 @@ enum ConfigSync {
         CFNotificationCenterGetDarwinNotifyCenter(),
         CFNotificationName(WallpaperRequest.notification as CFString), nil, nil, true)
     }
-    if let old = previous?.video, old.id != video.id {
-      removeSelection(old, in: directory)
-    }
+    removeLeftovers(selected: video)
     return request
   }
 }
@@ -210,7 +234,13 @@ enum ConfigSync {
 @MainActor final class ConfigWatcher {
   private let configURL: URL
   private let onChange: @MainActor () -> Void
-  private var directorySource: DispatchSourceFileSystemObject?
+  private struct FolderID: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let isConfigFolder: Bool
+  }
+  private var folderSource: DispatchSourceFileSystemObject?
+  private var watchedFolder: FolderID?
   private var fileSource: DispatchSourceFileSystemObject?
   private var debounce: Timer?
 
@@ -225,7 +255,7 @@ enum ConfigSync {
         "Unable to create config directory \(parent.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
       )
     }
-    watchDirectory(parent)
+    watchFolder()
     watchFile()
   }
 
@@ -234,25 +264,57 @@ enum ConfigSync {
     debounce = nil
     fileSource?.cancel()
     fileSource = nil
-    directorySource?.cancel()
-    directorySource = nil
+    folderSource?.cancel()
+    folderSource = nil
+    watchedFolder = nil
   }
 
-  private func watchDirectory(_ parent: URL) {
-    let fd = open(parent.path, O_EVTONLY | O_CLOEXEC)
-    guard fd >= 0 else {
-      configLog.error(
-        "Unable to watch config directory \(parent.path, privacy: .public): errno=\(errno)")
-      return
+  private func openNearestFolder() -> (fd: Int32, id: FolderID)? {
+    var url = configURL.deletingLastPathComponent()
+    while true {
+      let fd = open(url.path, O_EVTONLY | O_CLOEXEC)
+      var info = stat()
+      if fd >= 0, fstat(fd, &info) == 0 {
+        let isConfigFolder = url == configURL.deletingLastPathComponent()
+        return (
+          fd, FolderID(device: info.st_dev, inode: info.st_ino, isConfigFolder: isConfigFolder)
+        )
+      }
+      if fd >= 0 { close(fd) }
+      guard url.path != "/" else { return nil }
+      url.deleteLastPathComponent()
     }
-    let source = DispatchSource.makeFileSystemObjectSource(
-      fileDescriptor: fd, eventMask: [.write, .rename, .delete, .attrib, .link], queue: .main)
-    source.setEventHandler { [weak self] in
-      MainActor.assumeIsolated { self?.schedule() }
+  }
+
+  // A deleted folder's watch never fires again, so wait for its return on the nearest one above it.
+  private func watchFolder() {
+    while true {
+      guard let (fd, id) = openNearestFolder() else {
+        configLog.error("Unable to watch \(self.configURL.path, privacy: .public): errno=\(errno)")
+        return
+      }
+      // Looking again after each new watch catches a folder created just before it.
+      guard id != watchedFolder else {
+        close(fd)
+        return
+      }
+      folderSource?.cancel()
+      let source = DispatchSource.makeFileSystemObjectSource(
+        fileDescriptor: fd, eventMask: [.write, .rename, .delete, .attrib, .link], queue: .main)
+      source.setEventHandler { [weak self] in
+        MainActor.assumeIsolated { self?.folderChanged() }
+      }
+      source.setCancelHandler { close(fd) }
+      source.resume()
+      folderSource = source
+      watchedFolder = id
     }
-    source.setCancelHandler { close(fd) }
-    source.resume()
-    directorySource = source
+  }
+
+  private func folderChanged() {
+    let wasPresent = watchedFolder?.isConfigFolder == true
+    watchFolder()
+    if wasPresent || watchedFolder?.isConfigFolder == true { schedule() }
   }
 
   private func watchFile() {

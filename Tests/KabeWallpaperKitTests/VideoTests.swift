@@ -125,7 +125,7 @@ private final class FakeSampleBufferTarget: SampleBufferTarget, @unchecked Senda
   let stallCallbacks = OSAllocatedUnfairLock(initialState: 0)
   let renderer = try VideoRenderer(
     url: url, stallTimeout: .milliseconds(60),
-    onStall: { stallCallbacks.withLock { $0 += 1 } })
+    onFailure: { stallCallbacks.withLock { $0 += 1 } })
   defer { renderer.stop() }
   renderer.configureTargets([target], reasons: [])
   try await waitFor { renderer.hasFailed && stallCallbacks.withLock { $0 == 1 } }
@@ -170,7 +170,7 @@ private final class FakeSampleBufferTarget: SampleBufferTarget, @unchecked Senda
   try Data(message.utf8).write(to: control, options: .atomic)
   let host = WallpaperHost(
     directory: directory, diagnostics: true, stallTimeout: .milliseconds(60),
-    stallRecoveryDelay: .milliseconds(50))
+    recoveryDelay: .milliseconds(50))
   _ = try host.acquire("desktop" as NSString, request: nil)
   defer { try? host.invalidate("desktop" as NSString) }
   try await waitFor { (host.renderer?.status.frames ?? 0) >= 4 }
@@ -301,6 +301,92 @@ private final class FakeSampleBufferTarget: SampleBufferTarget, @unchecked Senda
   let resumedAt = try #require(renderer.lastResumeTimeSeconds)
   #expect(resumedAt > 0)
   #expect(renderer.status.error == nil)
+}
+
+@Test @MainActor func openGOPMovieResumesPastTheFirstKeyframe() async throws {
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    UUID().uuidString + ".mp4")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try await MovieFixture.write(
+    to: url, width: 320, height: 180, frames: 72, codec: .hevc, keyFrameInterval: 12,
+    allowFrameReordering: true)
+  try MovieFixture.hideOpenGOPs(in: url)
+  let target = FakeSampleBufferTarget()
+  let renderer = try VideoRenderer(url: url, teardownDelay: .milliseconds(50))
+  defer { renderer.stop() }
+  for (cycle, frames) in [16, 30, 45, 58].enumerated() {
+    renderer.configureTargets([target], reasons: [])
+    try await waitFor { target.timestamps.count >= frames || renderer.hasFailed }
+    renderer.configureTargets([target], reasons: [.coverage])
+    try await waitFor { renderer.decoderReleaseCount > cycle || renderer.hasFailed }
+    try #require(renderer.status.error == nil)
+    let held = target.timestamps.count
+    renderer.configureTargets([target], reasons: [])
+    try await waitFor { target.timestamps.count >= held + 4 || renderer.hasFailed }
+    try #require(renderer.status.error == nil)
+    #expect((renderer.lastResumeTimeSeconds ?? 0) > 0.5)
+  }
+  let stamps = target.timestamps
+  for index in 1..<stamps.count {
+    #expect(abs(stamps[index] - stamps[index - 1] - 1.0 / 24) < 0.001)
+  }
+}
+
+@Test @MainActor func surfaceAddedWhilePausedShowsTheHeldFrame() async throws {
+  let url = FileManager.default.temporaryDirectory.appendingPathComponent(
+    UUID().uuidString + ".mp4")
+  defer { try? FileManager.default.removeItem(at: url) }
+  try await MovieFixture.write(to: url, width: 160, height: 90, frames: 48)
+  let renderer = try VideoRenderer(url: url, teardownDelay: .milliseconds(50))
+  defer { renderer.stop() }
+  let first = FakeSampleBufferTarget()
+  renderer.configureTargets([first], reasons: [])
+  try await waitFor { first.timestamps.count >= 10 }
+  renderer.configureTargets([first], reasons: [.battery])
+
+  // One joins before the decoder teardown and one after it.
+  let early = FakeSampleBufferTarget()
+  renderer.configureTargets([first, early], reasons: [.battery])
+  try await waitFor { renderer.decoderReleaseCount == 1 }
+  let late = FakeSampleBufferTarget()
+  renderer.configureTargets([first, early, late], reasons: [.battery])
+  let held = try #require(renderer.snapshotFrame).time.seconds
+  #expect(early.timestamps.first == held)
+  #expect(late.timestamps == [held])
+
+  // Reconfiguring the same surfaces must not enqueue the frame again.
+  let counts = [first, early, late].map(\.timestamps.count)
+  renderer.configureTargets([first, early, late], reasons: [.battery, .coverage])
+  #expect([first, early, late].map(\.timestamps.count) == counts)
+
+  renderer.configureTargets([first, early, late], reasons: [])
+  try await waitFor { late.timestamps.count >= 6 }
+  #expect(Array(first.timestamps.suffix(5)) == Array(late.timestamps.suffix(5)))
+  for stamps in [first, early, late].map(\.timestamps) {
+    #expect(stamps == stamps.sorted() && Set(stamps).count == stamps.count)
+  }
+}
+
+@Test @MainActor func wallpaperHostRebuildsRendererAfterDecodeFailure() async throws {
+  try #require(WallpaperFramework.loadError == nil)
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let id = UUID().uuidString
+  let movie = directory.appendingPathComponent(id + ".mp4")
+  try Data("not a movie".utf8).write(to: movie)
+  let readable = movie.appendingPathExtension("tmp.mp4")
+  try await MovieFixture.write(to: readable, frames: 36)
+  let message = #"{"id":"play","video":{"id":"\#(id)","container":"mp4","name":"movie.mp4"}}"#
+  try Data(message.utf8).write(
+    to: directory.appendingPathComponent("control.json"), options: .atomic)
+  let host = WallpaperHost(directory: directory, recoveryDelay: .milliseconds(400))
+  _ = try host.acquire("desktop" as NSString, request: nil)
+  defer { try? host.invalidate("desktop" as NSString) }
+  try await waitFor { host.renderer?.hasFailed == true }
+  _ = try FileManager.default.replaceItemAt(movie, withItemAt: readable)
+  try await waitFor { (host.renderer?.status.frames ?? 0) >= 4 }
+  #expect(host.renderer?.status.error == nil)
 }
 
 @Test @MainActor func multiDisplayPlaybackStaysInSync() async throws {
@@ -509,4 +595,118 @@ private final class FakeSampleBufferTarget: SampleBufferTarget, @unchecked Senda
   #expect(try read()["contexts"] as? Int == 1)
   try host.invalidate("desktop" as NSString)
   #expect(try read()["playback"] == nil)
+}
+
+@Test @MainActor func deadCompanionReleasesItsPause() async throws {
+  try #require(WallpaperFramework.loadError == nil)
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let id = UUID().uuidString
+  try await MovieFixture.write(to: directory.appendingPathComponent(id + ".mp4"), frames: 36)
+  let message = #"{"id":"play","video":{"id":"\#(id)","container":"mp4","name":"movie.mp4"}}"#
+  try Data(message.utf8).write(
+    to: directory.appendingPathComponent("control.json"), options: .atomic)
+  let covered = #"{"videoID":"\#(id)","suspended":[],"minimumCoverage":95}"#
+  try Data(covered.utf8).write(
+    to: directory.appendingPathComponent("desktop.json"), options: .atomic)
+  let companion = open(directory.path, O_RDONLY | O_CLOEXEC)
+  defer { close(companion) }
+  try #require(flock(companion, LOCK_EX | LOCK_NB) == 0)
+
+  let asleep = OSAllocatedUnfairLock(initialState: true)
+  let host = WallpaperHost(
+    directory: directory, companionCheckInterval: .milliseconds(40),
+    displayIsAsleep: { asleep.withLock { $0 } })
+  _ = try host.acquire("desktop" as NSString, request: nil)
+  defer { try? host.invalidate("desktop" as NSString) }
+  try await waitFor { host.renderer?.status.frames == 1 }
+  try await Task.sleep(for: .milliseconds(200))
+  #expect(host.renderer?.status.rate == 0)
+
+  // Nothing announces the loss: a dead companion posts no notification.
+  try #require(flock(companion, LOCK_UN) == 0)
+  try await Task.sleep(for: .milliseconds(200))
+  #expect(host.renderer?.status.rate == 0)
+  host.refresh()
+  try await Task.sleep(for: .milliseconds(200))
+  #expect(host.renderer?.status.rate == 0)
+  try host.update("desktop" as NSString, request: nil)
+  try await Task.sleep(for: .milliseconds(200))
+  #expect(host.renderer?.status.rate == 0)
+  asleep.withLock { $0 = false }
+  try await waitFor { host.renderer?.status.rate == 1 }
+
+  // A companion that starts at any moment must find its lock free.
+  let done = OSAllocatedUnfairLock(initialState: false)
+  let contender = Task.detached {
+    var refusals = 0
+    while !done.withLock({ $0 }) {
+      if flock(companion, LOCK_EX | LOCK_NB) == 0 {
+        flock(companion, LOCK_UN)
+      } else {
+        refusals += 1
+      }
+    }
+    return refusals
+  }
+  for _ in 0..<500 { host.refresh() }
+  done.withLock { $0 = true }
+  #expect(await contender.value == 0)
+}
+
+@Test @MainActor func deadCompanionIsReopenedAtMostThreeTimes() async throws {
+  try #require(WallpaperFramework.loadError == nil)
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let id = UUID().uuidString
+  let message = #"{"id":"play","video":{"id":"\#(id)","container":"mp4","name":"movie.mp4"}}"#
+  try Data(message.utf8).write(
+    to: directory.appendingPathComponent("control.json"), options: .atomic)
+  let covered = #"{"videoID":"\#(id)","suspended":[],"minimumCoverage":95}"#
+  try Data(covered.utf8).write(
+    to: directory.appendingPathComponent("desktop.json"), options: .atomic)
+  let companion = open(directory.path, O_RDONLY | O_CLOEXEC)
+  defer { close(companion) }
+
+  let opens = OSAllocatedUnfairLock(initialState: 0)
+  let starts = OSAllocatedUnfairLock(initialState: true)
+  var opened: Int { opens.withLock { $0 } }
+  let host = WallpaperHost(
+    directory: directory, companionCheckInterval: .milliseconds(40), displayIsAsleep: { false },
+    openCompanion: {
+      opens.withLock { $0 += 1 }
+      if starts.withLock({ $0 }) { _ = flock(companion, LOCK_EX | LOCK_NB) }
+    })
+  _ = try host.acquire("desktop" as NSString, request: nil)
+
+  // With launch at login turned off no companion ever ran, and none is started.
+  try await Task.sleep(for: .milliseconds(300))
+  #expect(opened == 0)
+
+  try #require(flock(companion, LOCK_EX | LOCK_NB) == 0)
+  host.refresh()
+  try await Task.sleep(for: .milliseconds(300))
+  #expect(opened == 0)
+  try #require(flock(companion, LOCK_UN) == 0)
+  try await waitFor { opened == 1 }
+  try await Task.sleep(for: .milliseconds(300))
+  #expect(opened == 1)
+
+  // One that never comes up again uses the remaining attempts.
+  starts.withLock { $0 = false }
+  try #require(flock(companion, LOCK_UN) == 0)
+  try await waitFor { opened == 3 }
+  try await Task.sleep(for: .milliseconds(300))
+  #expect(opened == 3)
+  try host.invalidate("desktop" as NSString)
+}
+
+@Test func companionIsTheAppAroundTheExtension() {
+  let inside = "Contents/Extensions/KabeWallpaperExtension.appex"
+  #expect(
+    CompanionApp.url(for: URL(fileURLWithPath: "/Users/a/Applications/Kabe.app/\(inside)"))?.path
+      == "/Users/a/Applications/Kabe.app")
+  #expect(CompanionApp.url(for: URL(fileURLWithPath: "/tmp/build/xctest")) == nil)
 }

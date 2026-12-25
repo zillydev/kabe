@@ -33,7 +33,7 @@ The awake Lock Screen plays through window-coverage pauses while continuing to r
 
 ## Remove
 
-Choose another wallpaper in System Settings, toggle Kabe off in System Settings → General → Login Items & Extensions, quit Kabe in Activity Monitor, and move `~/Applications/Kabe.app` to the Trash. Remove `~/.config/kabe/config.json` and `/Users/Shared/Kabe` if you want to discard your settings and staged media.
+Choose another wallpaper in System Settings first, because the Kabe wallpaper reopens its companion when it stops. Then toggle Kabe off in System Settings → General → Login Items & Extensions, quit Kabe in Activity Monitor, and move `~/Applications/Kabe.app` to the Trash. Remove `~/.config/kabe/config.json` and `/Users/Shared/Kabe` if you want to discard your settings and staged media.
 
 ## Development
 

@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import OSLog
 import QuartzCore
 import Testing
 
@@ -248,4 +249,19 @@ private func makeUpdateRequestXPC(
   #expect(result.flags["settings"] == true)
   #expect(result.flags["acquire"] == true)
   #expect(result.events == ["settings", "acquire", "update", "invalidate"])
+}
+
+// `log stream` drops info entries from a process that has just launched, and proofs need this one.
+@Test func acceptedConnectionIsLoggedAboveInfo() throws {
+  try #require(WallpaperFramework.loadError == nil)
+  let listener = NSXPCListener.anonymous()
+  let connection = NSXPCConnection(listenerEndpoint: listener.endpoint)
+  defer { connection.invalidate() }
+  #expect(WallpaperFramework.accept(connection))
+  let entries = try OSLogStore(scope: .currentProcessIdentifier).getEntries(
+    matching: NSPredicate(format: "subsystem == %@", "com.zillydev.kabe.wallpaper"))
+  let accepted = entries.compactMap { $0 as? OSLogEntryLog }.last {
+    $0.composedMessage.hasPrefix("Accepted wallpaper connection")
+  }
+  #expect(accepted?.level == .notice)
 }

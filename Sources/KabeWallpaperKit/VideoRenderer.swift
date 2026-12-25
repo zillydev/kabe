@@ -204,11 +204,14 @@ private final class HardwareDecoder: @unchecked Sendable {
     return (created, sessionGeneration)
   }
 
-  func decode(_ sample: CMSampleBuffer, skipOutput: Bool, synchronous: Bool = false) throws
-    -> [FrameReorderQueue.Entry]
-  {
+  // Frames shown before `keyframe` but decoded after it reference a GOP the reader never delivered.
+  func decode(
+    _ sample: CMSampleBuffer, skipOutput: Bool, synchronous: Bool = false,
+    droppingBefore keyframe: CMTime? = nil
+  ) throws -> [FrameReorderQueue.Entry] {
     let count = CMSampleBufferGetNumSamples(sample)
     guard count > 0 else { return [] }
+    if let keyframe, CMSampleBufferGetPresentationTimeStamp(sample) < keyframe { return [] }
     if count > 1 {
       var entries: [FrameReorderQueue.Entry] = []
       for index in 0..<count {
@@ -328,21 +331,21 @@ final class VideoRenderer: @unchecked Sendable {
   private var lastSeekResume: Double?
   private let publish: (@Sendable () -> Void)?
   private let onTransform: (@MainActor @Sendable (CGAffineTransform) -> Void)?
-  private let onStall: (@Sendable () -> Void)?
+  private let onFailure: (@Sendable () -> Void)?
 
   init(
     url: URL,
     teardownDelay: Duration = .milliseconds(800),
     stallTimeout: Duration = .milliseconds(500),
     onTransform: (@MainActor @Sendable (CGAffineTransform) -> Void)? = nil,
-    onStall: (@Sendable () -> Void)? = nil,
+    onFailure: (@Sendable () -> Void)? = nil,
     publish: (@Sendable () -> Void)? = nil
   ) throws {
     self.url = url
     self.teardownDelay = teardownDelay
     self.stallTimeout = stallTimeout
     self.onTransform = onTransform
-    self.onStall = onStall
+    self.onFailure = onFailure
     self.publish = publish
     var value: CMTimebase?
     guard
@@ -388,7 +391,9 @@ final class VideoRenderer: @unchecked Sendable {
     lock.withLock {
       guard !stopped else { return }
       let wasPaused = paused
+      let joined = nextTargets.filter { next in !targets.contains { $0 === next } }
       targets = nextTargets
+      showQueuedFrames(on: joined)
       playback.reasons = reasons
       updateRate()
       if !paused {
@@ -402,6 +407,23 @@ final class VideoRenderer: @unchecked Sendable {
       }
       if task == nil {
         task = Task.detached(priority: .utility) { [weak self] in await self?.run() }
+      }
+    }
+  }
+
+  // A paused producer enqueues nothing, so a new surface needs the frames the others already hold.
+  private func showQueuedFrames(on joined: [any SampleBufferTarget]) {
+    guard !joined.isEmpty else { return }
+    let now = CMTimebaseGetTime(clock)
+    let current = pictures.lastIndex { $0.time <= now } ?? pictures.startIndex
+    for frame in pictures[current...] {
+      do {
+        let sample = try Self.sampleBuffer(
+          frame.buffer, format: CMVideoFormatDescription(imageBuffer: frame.buffer),
+          duration: .invalid, at: frame.time)
+        for target in joined { target.enqueue(sample) }
+      } catch {
+        log.error("New surface: \(error.localizedDescription, privacy: .public)")
       }
     }
   }
@@ -606,6 +628,7 @@ final class VideoRenderer: @unchecked Sendable {
         var deliveredInPass = false
         var releasedForPause = false
         let seekTarget = resumeTime
+        var resumeKeyframe: CMTime?
         if seekTarget != nil {
           timeline.continueFromEnd()
         }
@@ -665,7 +688,11 @@ final class VideoRenderer: @unchecked Sendable {
           let skip = seekTarget.map { sample.presentationTimeStamp < $0 } ?? false
           let needFirst = lock.withLock { frames == 0 }
           let decoded = try sample.withUnsafeSampleBuffer { buffer in
-            try decoder.decode(buffer, skipOutput: skip, synchronous: needFirst)
+            if seekTarget != nil, resumeKeyframe == nil, CMSampleBufferGetNumSamples(buffer) > 0 {
+              resumeKeyframe = CMSampleBufferGetPresentationTimeStamp(buffer)
+            }
+            return try decoder.decode(
+              buffer, skipOutput: skip, synchronous: needFirst, droppingBefore: resumeKeyframe)
           }
           lock.withLock { decoderActive = decoder.isActive }
           for entry in decoded {
@@ -718,10 +745,24 @@ final class VideoRenderer: @unchecked Sendable {
         updateRate()
       }
       publish?()
-      if error is VideoRendererError {
-        onStall?()
-      }
+      onFailure?()
     }
+  }
+
+  private static func sampleBuffer(
+    _ pixelBuffer: CVPixelBuffer, format: CMVideoFormatDescription, duration: CMTime,
+    at time: CMTime
+  ) throws -> CMSampleBuffer {
+    var timing = CMSampleTimingInfo(
+      duration: duration, presentationTimeStamp: time, decodeTimeStamp: .invalid)
+    var result: CMSampleBuffer?
+    guard
+      CMSampleBufferCreateForImageBuffer(
+        allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, dataReady: true,
+        makeDataReadyCallback: nil, refcon: nil, formatDescription: format,
+        sampleTiming: &timing, sampleBufferOut: &result) == noErr, let result
+    else { throw CocoaError(.fileReadCorruptFile) }
+    return result
   }
 
   private func enqueue(
@@ -732,15 +773,8 @@ final class VideoRenderer: @unchecked Sendable {
       guard !stopped, !paused || frames == 0,
         !targets.isEmpty, targets.allSatisfy(\.isReadyForMoreMediaData)
       else { return false }
-      var timing = CMSampleTimingInfo(
-        duration: duration, presentationTimeStamp: time, decodeTimeStamp: .invalid)
-      var result: CMSampleBuffer?
-      guard
-        CMSampleBufferCreateForImageBuffer(
-          allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, dataReady: true,
-          makeDataReadyCallback: nil, refcon: nil, formatDescription: format,
-          sampleTiming: &timing, sampleBufferOut: &result) == noErr, let result
-      else { throw CocoaError(.fileReadCorruptFile) }
+      let result = try Self.sampleBuffer(
+        pixelBuffer, format: format, duration: duration, at: time)
       for target in targets {
         target.enqueue(result)
       }

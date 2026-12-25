@@ -3,11 +3,13 @@
 import json
 import os
 import pty
+import queue
 import re
 import select
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import contextmanager, suppress
@@ -23,8 +25,10 @@ from desktop import (
     find_tile,
     matches_pause,
     terminal_icon,
+    wait_for_boot,
 )
 from PIL import Image
+from twisted.internet import reactor
 from vncdotool import api
 from vncdotool import client as vnc
 
@@ -144,6 +148,27 @@ def capture(client, path):
         return image.convert("RGB")
 
 
+def drop_capture(client):
+    if client.protocol is None:
+        raise ConnectionError("Tart's VNC server did not accept the connection")
+    done = threading.Event()
+
+    def reset():
+        # vncdotool runs calls one after another, so finish the stuck one with the last known screen.
+        # Its reply goes to the old queue. In the new one it would answer the next call instead.
+        screen = client.protocol
+        pending, screen.deferred = screen.deferred, None
+        screen.screen = screen.screen or Image.new("RGB", (1, 1))
+        if pending:
+            pending.callback(screen)
+        client.queue = queue.Queue()
+        done.set()
+
+    reactor.callFromThread(reset)
+    if not done.wait(10):
+        raise ConnectionError("The VNC client stopped responding")
+
+
 def click(client, x, y):
     client.mouseMove(x, y)
     client.mousePress(1)
@@ -173,7 +198,10 @@ def start(client, share, output):
             return terminal_icon(screen)
         return None
 
-    icon = wait("Finder on the pinned guest desktop", ready, 105)
+    client.mouseMove(400, 400)  # Returns once connected, which may take the full timeout.
+    client.timeout, patience = 40, client.timeout
+    icon = wait_for_boot(ready, lambda: drop_capture(client))
+    client.timeout = patience
     click(client, 155, 232)
     time.sleep(1)
     launch_script(client, icon)
@@ -380,7 +408,8 @@ def run(share, output):
             start(client, share, output)
             check_movie(client, share, output)
             check_automatic(client, share, output)
-            wait("guest logs", lambda: completed(share))
+            # The guest waits for the wallpaper to reopen its companion before it finishes.
+            wait("guest logs", lambda: completed(share), 90)
             time.sleep(1)
             check_log((share / "extension.log").read_text())
         print("Booting the same guest to check launch at login", flush=True)

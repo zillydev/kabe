@@ -1,5 +1,21 @@
 """Acceptance checks shared by the VM driver and its negative tests."""
 
+import time
+
+
+def wait_for_boot(look, drop_capture, timeout=300, clock=time.monotonic, sleep=time.sleep):
+    # Virtualization can answer no capture for a while after the boot screen. Kabe isn't installed
+    # yet, so asking again hides none of its failures.
+    deadline = clock() + timeout
+    while clock() < deadline:
+        try:
+            if icon := look():
+                return icon
+        except TimeoutError:
+            drop_capture()
+        sleep(0.5)
+    raise TimeoutError("Timed out waiting for Finder on the pinned guest desktop. Inspect boot.png.")
+
 
 def acknowledged(request, status):
     return (

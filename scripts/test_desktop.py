@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock
 
 from desktop import (
     acknowledged,
@@ -8,10 +9,40 @@ from desktop import (
     find_tile,
     matches_pause,
     terminal_icon,
+    wait_for_boot,
 )
 
 
 class DesktopTests(unittest.TestCase):
+    def test_boot_outlasts_slow_captures_on_one_connection(self):
+        def boot(*outcomes, timeout=60):
+            outcomes = iter(outcomes)
+            now = [0]
+            dropped = []
+
+            def look():
+                outcome = next(outcomes)
+                if outcome is TimeoutError:
+                    now[0] += 40
+                    raise TimeoutError
+                return outcome
+
+            def sleep(seconds):
+                now[0] += seconds
+
+            icon = wait_for_boot(
+                look, lambda: dropped.append(now[0]), timeout, clock=lambda: now[0], sleep=sleep
+            )
+            return icon, dropped
+
+        self.assertEqual(boot(None, TimeoutError, None, 1730), (1730, [40.5]))
+        with self.assertRaisesRegex(TimeoutError, "Finder"):
+            boot(TimeoutError, TimeoutError, 1730)
+
+        # Only a slow capture is retried. A lost guest or a bad frame is not.
+        with self.assertRaises(ConnectionError):
+            wait_for_boot(Mock(side_effect=ConnectionError), self.fail)
+
     def test_terminal_moves_when_a_window_is_restored(self):
         class Dock:
             size = (2048, 1536)

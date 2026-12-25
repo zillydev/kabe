@@ -5,17 +5,19 @@ import Foundation
 enum MovieFixture {
   static func write(
     to url: URL, width: Int = 160, height: Int = 90, frames: Int = 12,
+    codec: AVVideoCodecType = .h264, keyFrameInterval: Int? = nil,
     allowFrameReordering: Bool = false, transform: CGAffineTransform = .identity
   ) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
     var compression: [String: Any] = [AVVideoAllowFrameReorderingKey: allowFrameReordering]
-    if allowFrameReordering {
+    if let keyFrameInterval { compression[AVVideoMaxKeyFrameIntervalKey] = keyFrameInterval }
+    if allowFrameReordering, codec == .h264 {
       compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
     }
     let input = AVAssetWriterInput(
       mediaType: .video,
       outputSettings: [
-        AVVideoCodecKey: AVVideoCodecType.h264,
+        AVVideoCodecKey: codec,
         AVVideoWidthKey: width, AVVideoHeightKey: height,
         AVVideoCompressionPropertiesKey: compression,
       ])
@@ -32,6 +34,20 @@ enum MovieFixture {
     receiver.finish()
     await writer.finishWriting()
     guard writer.status == .completed else { throw writer.error ?? CocoaError(.fileWriteUnknown) }
+  }
+
+  // AVAssetWriter labels open-GOP keyframes in sample groups that ffmpeg's files lack.
+  static func hideOpenGOPs(in url: URL) throws {
+    var data = try Data(contentsOf: url)
+    guard let movie = data.range(of: Data("moov".utf8)) else {
+      throw CocoaError(.fileReadCorruptFile)
+    }
+    for box in ["sgpd", "sbgp"] {
+      guard let found = data.range(of: Data(box.utf8), in: movie.upperBound..<data.endIndex)
+      else { throw CocoaError(.fileReadCorruptFile) }
+      data.replaceSubrange(found, with: Data("free".utf8))
+    }
+    try data.write(to: url)
   }
 
   private static func sky(width: Int, height: Int, phase: Double) throws -> CVReadOnlyPixelBuffer {

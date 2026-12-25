@@ -81,7 +81,7 @@ fi
 echo "$boot" > first-boot
 /usr/bin/log stream --style compact --level info --predicate 'subsystem == "com.zillydev.kabe.wallpaper" OR process == "KabeWallpaperExtension" OR eventMessage CONTAINS[c] "com.zillydev.kabe.wallpaper"' > extension.log &
 logger_pid=$!
-trap 'echo $? > exit-code; kill "$logger_pid"' EXIT
+trap 'echo $? > exit-code; kill "$logger_pid" 2>/dev/null || true' EXIT
 
 mkdir -p -m 700 /Users/Shared/Kabe
 touch /Users/Shared/Kabe/diagnostics
@@ -143,13 +143,33 @@ if [[ -n "${cover_pid:-}" ]]; then
     wait "$cover_pid" 2>/dev/null || true
 fi
 
-# Exclude window restoration and stale observations as evidence of launch at login.
 pid=$(companion)
 [[ "$pid" =~ ^[0-9]+$ ]]
-kill "$pid"
+kill -9 "$pid"
+for ((i=0; i<60; i++)); do
+    reopened=$(companion)
+    [[ "$reopened" =~ ^[0-9]+$ && "$reopened" != "$pid" ]] && break
+    sleep 0.5
+done
+[[ "$reopened" =~ ^[0-9]+$ && "$reopened" != "$pid" ]] || {
+    echo "The wallpaper did not reopen the companion within 30 s"
+    exit 1
+}
+echo "Verified the wallpaper reopened companion $pid as $reopened"
+
+# Exclude window restoration, stale observations and the wallpaper as evidence of launch at login.
+# A fresh extension has seen no companion, so it reopens none.
+kill "$logger_pid"
+kill "$reopened"
 for ((i=0; i<50; i++)); do
-    [[ -z "$(companion)" ]] && break
+    kill -0 "$reopened" 2>/dev/null || break
     sleep 0.1
 done
+if kill -0 "$reopened" 2>/dev/null; then
+    echo "Companion $reopened did not exit within 5 s of SIGTERM"
+    exit 1
+fi
+killall -9 KabeWallpaperExtension || true
+sleep 15
 [[ -z "$(companion)" ]]
 rm -f /Users/Shared/Kabe/desktop.json

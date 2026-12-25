@@ -21,6 +21,17 @@ package struct VideoFile: Codable, Equatable, Sendable {
 
   package var posterFilename: String? { filename.map { $0 + ".png" } }
 
+  package var stagedNames: [String] { [filename, posterFilename].compactMap { $0 } }
+
+  package static func isStagedName(_ name: String) -> Bool {
+    let movie = name.hasSuffix(".png") ? String(name.dropLast(4)) : name
+    let parts = movie.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 2, let container = Container(rawValue: String(parts[1])) else {
+      return false
+    }
+    return VideoFile(id: String(parts[0]), container: container, name: name).filename != nil
+  }
+
   package var filename: String? {
     let bytes = Array(id.utf8)
     guard bytes.count == 36 else { return nil }

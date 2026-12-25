@@ -144,7 +144,7 @@ extension WallpaperFramework {
       connection.exportedInterface = try interface()
       connection.exportedObject = WallpaperConnection()
       connection.resume()
-      log.info("Accepted wallpaper connection from PID \(connection.processIdentifier)")
+      log.notice("Accepted wallpaper connection from PID \(connection.processIdentifier)")
       return true
     } catch {
       log.error(

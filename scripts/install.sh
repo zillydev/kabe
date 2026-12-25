@@ -14,7 +14,15 @@ if [[ -e "$destination" && ! -d "$destination" ]]; then
 fi
 mkdir -p "$apps"
 stage=$(mktemp -d "$apps/.kabe.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
+previous="$stage/previous.app"
+clean_up() {
+    # An interrupted swap leaves the only copy of the old bundle in the stage.
+    if [[ -d "$previous" && ! -e "$destination" ]]; then
+        mv "$previous" "$destination"
+    fi
+    rm -rf "$stage"
+}
+trap clean_up EXIT
 ditto -x -k "$archive" "$stage"
 app="$stage/Kabe.app"
 extension="$app/Contents/Extensions/KabeWallpaperExtension.appex"
@@ -26,6 +34,7 @@ extension_bin="$destination/Contents/Extensions/KabeWallpaperExtension.appex/Con
 wallpaper_store="$HOME/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
 reinstall=0
 reload_wallpaper=0
+companion_stopped=0
 
 matching_pids() {
     local target=$1
@@ -50,6 +59,7 @@ fi
 if [[ "$reinstall" == "1" && "${KABE_INSTALL_SKIP_LAUNCH:-}" != "1" ]]; then
     pids=$(matching_pids "$binary")
     if [[ -n "$pids" ]]; then
+        companion_stopped=1
         while IFS= read -r pid; do
             [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
         done <<< "$pids"
@@ -71,33 +81,16 @@ if [[ "$reinstall" == "1" && "${KABE_INSTALL_SKIP_LAUNCH:-}" != "1" ]]; then
     fi
 fi
 
-previous="$stage/previous.app"
-rollback() {
-    rm -rf "$destination"
-    if [[ -d "$previous" ]]; then
-        mv "$previous" "$destination"
-    fi
+open_companion() {
+    open -g "$destination"
 }
 
-if [[ "$reinstall" == "1" ]]; then
-    mv "$destination" "$previous"
-fi
-if ! mv "$app" "$destination"; then
-    rollback
-    echo "Failed to install $destination." >&2
-    exit 1
-fi
+print_open_hint() {
+    echo "Open $destination yourself to start Kabe." >&2
+}
 
-if [[ "${KABE_INSTALL_SKIP_LAUNCH:-}" != "1" ]]; then
-    if ! "$binary" --enable-login; then
-        rollback
-        echo "Failed to enable launch at login; restored previous bundle." >&2
-        exit 1
-    fi
-    open -g "$destination"
-fi
-
-if [[ "$reload_wallpaper" == "1" ]]; then
+reload_wallpaper_agent() {
+    [[ "$reload_wallpaper" == "1" ]] || return 0
     echo "Reloading WallpaperAgent for updated Kabe wallpaper extension."
     if [[ "${KABE_INSTALL_SKIP_LAUNCH:-}" != "1" ]]; then
         for ((i=0; i<30; i++)); do
@@ -108,6 +101,41 @@ if [[ "$reload_wallpaper" == "1" ]]; then
         done
         killall WallpaperAgent 2>/dev/null || true
     fi
+}
+
+# Leave the Mac as it was found: previous bundle in place, its companion running, its wallpaper live.
+roll_back() {
+    if [[ -d "$previous" ]]; then
+        rm -rf "$destination"
+        mv "$previous" "$destination"
+    elif [[ "$reinstall" == "0" ]]; then
+        rm -rf "$destination"
+    fi
+    if [[ "$companion_stopped" == "1" ]]; then
+        open_companion || print_open_hint
+    fi
+    reload_wallpaper_agent
+    echo "$1" >&2
+    exit 1
+}
+
+if [[ "$reinstall" == "1" ]]; then
+    mv "$destination" "$previous" || roll_back "Failed to replace $destination."
+fi
+mv "$app" "$destination" || roll_back "Failed to install $destination."
+
+companion_opened=1
+if [[ "${KABE_INSTALL_SKIP_LAUNCH:-}" != "1" ]]; then
+    "$binary" --enable-login ||
+        roll_back "Failed to enable launch at login; restored previous bundle."
+    open_companion || companion_opened=0
+fi
+
+reload_wallpaper_agent
+
+if [[ "$companion_opened" == "0" ]]; then
+    print_open_hint
+    exit 1
 fi
 
 echo "Installed $destination"
