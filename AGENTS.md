@@ -4,7 +4,7 @@ Native local video wallpaper for arm64 macOS 26+. Swift 6, SwiftPM, Apple Comman
 
 ## Map
 
-- [Architecture & rendering spec](docs/specs/2026-12-12-kabe.md) and [config-driven UX spec](docs/specs/2026-12-13-config-driven-ux.md) cover the video pipeline, config file, pause policy, process boundary and acceptance criteria. For the private API probes see `~/my/Dev/Personal/kb/macos/wallpaper-extensionkit-macos27.md`.
+- [Architecture & rendering spec](docs/specs/2026-12-12-kabe.md) and [config-driven UX spec](docs/specs/2026-12-13-config-driven-ux.md) cover the video pipeline, config file, pause policy, process boundary and acceptance criteria. For the private API probes see `ccm kb show macos/wallpaper-extensionkit-macos27.md`.
 - `KabeCore` owns pure playback decisions, strict config decoding, power rules and coverage geometry with zero framework imports. Both the companion (`KabeApp`) and rendering library (`KabeWallpaperKit`) depend on it. `KabeWallpaperExtension` is the thin ExtensionFoundation entry point over the rendering library.
 - `WallpaperConnection` dispatches XPC handlers FIFO on `DispatchQueue.main`. The picker model, snapshot and remote context in `KabeWallpaperKit` use the Aerial wire format ([MIT notice](LICENSES/Aerial-MIT.txt)); keep snapshot wire layout checks next to the private encoder.
 - `SystemPower` reads IOKit in the companion independently of the window sampling timer. `DesktopMonitor` accepts an injectable `Environment` for unit tests and holds the exclusive directory lock on `/Users/Shared/Kabe/` while publishing `desktop.json`.
