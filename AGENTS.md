@@ -22,7 +22,7 @@ Run from the current worktree. Bare `make` prints help.
 | `make lint` | Strict Swift formatting, checkout-local build paths, executable mappings, target graph and imports |
 | `make app` | Build, sign and verify `build/Kabe.noindex/Kabe.app` locally |
 | `make package` | Create `build/Kabe.zip` containing the signed app and license notice |
-| `make install` | User action only. Install or update Kabe in `~/Applications`, enable launch at login, and open the companion |
+| `make install` | Install or update Kabe in `~/Applications`, enable launch at login, and open the companion. Agents run it only after the user says "merge", from the main copy: `make -C "$(ccm repo ls kabe --path)" install`. Never from a worktree |
 | `make hardware` | Measure isolated 1080p release playback, pause and resume in `build/hardware.json` |
 | `make test` | Lint, Swift unit and ABI tests with warnings as errors, release bundle and harness self-tests |
 | `make proofs` | Install Kabe in a fresh headless Tart clone, verify launch at login across two boots, config-driven video looping, power rules, coverage suspension, snapshots and Lock Screen playback, and save evidence under `screenshots/video-*` |
@@ -34,3 +34,4 @@ Run from the current worktree. Bare `make` prints help.
 1. Run `make test`. For a new custom check, plant a failing example in the corresponding `scripts/test_*.py` module.
 2. Exercise the affected path headlessly and inspect its output. Keep the host wallpaper untouched. Never launch, register or install a worktree bundle on the host. Use `make proofs` for live activation changes and inspect its screenshots and logs.
 3. Report mechanical evidence and remaining live or hardware checks separately. No guided hardware mode is available.
+4. After the user says "merge", and never before: land with `ccm repo land <dir> -m "<subject>"` from the workspace root, close finished todos (`ccm todo done <id>`), then run `make -C "$(ccm repo ls kabe --path)" install` and report its result.
